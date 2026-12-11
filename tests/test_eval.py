@@ -1,0 +1,48 @@
+"""Offline tests for eval.run_eval.evaluate_modes."""
+from __future__ import annotations
+
+import unittest
+
+from eval.run_eval import evaluate_mode, evaluate_modes
+from src.ingest import (
+    build_demo_papers,
+    extract_passages_from_paper,
+    extract_qa_samples_from_paper,
+)
+
+
+def _demo_papers_data():
+    return [
+        (extract_passages_from_paper(p), extract_qa_samples_from_paper(p))
+        for p in build_demo_papers()
+    ]
+
+
+class TestEvaluateModes(unittest.TestCase):
+    def test_bm25_matches_evaluate_mode(self) -> None:
+        data = _demo_papers_data()
+        via_modes = evaluate_modes(data, ["bm25"], top_k=5)
+        via_mode = evaluate_mode(
+            data, "bm25", top_k=5, enable_dense=False, enable_reranker=False
+        )
+        self.assertEqual(len(via_modes), 1)
+        self.assertEqual(via_modes[0].mode, "bm25")
+        self.assertEqual(via_modes[0].num_queries, 2)
+        self.assertEqual(via_modes[0].num_queries, via_mode.num_queries)
+        self.assertAlmostEqual(via_modes[0].recall_at_k, via_mode.recall_at_k)
+        self.assertAlmostEqual(via_modes[0].mrr, via_mode.mrr)
+
+    def test_demo_bm25_recall_is_perfect(self) -> None:
+        (metrics,) = evaluate_modes(_demo_papers_data(), ["bm25"], top_k=5)
+        self.assertEqual(metrics.recall_at_k, 1.0)
+
+    def test_empty_input_returns_zero_metrics_per_mode(self) -> None:
+        results = evaluate_modes([], ["bm25"], top_k=5)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].num_queries, 0)
+        self.assertEqual(results[0].recall_at_k, 0.0)
+        self.assertEqual(results[0].mrr, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

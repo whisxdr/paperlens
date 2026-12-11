@@ -37,6 +37,64 @@ def compute_query_metrics(
     return 0, 0.0
 
 
+def evaluate_modes(
+    papers_data: Sequence[tuple[list[Passage], list[QASample]]],
+    modes: Sequence[RetrievalMode],
+    top_k: int = 5,
+) -> list[EvalMetrics]:
+    """Run per-paper retrieval evaluation for several modes on shared retrievers.
+
+    Each paper's index is built once (dense/reranker stages only when a
+    requested mode needs them) and reused for every mode, avoiding the
+    repeated passage encoding that per-mode evaluation would incur.
+    Latency is query-only; index build time is excluded.
+    """
+    needs_dense = any(m != "bm25" for m in modes)
+    needs_rerank = "hybrid_rerank" in modes
+
+    totals: dict[str, dict[str, float]] = {
+        mode: {"queries": 0.0, "hits": 0.0, "rr": 0.0, "ms": 0.0} for mode in modes
+    }
+
+    for passages, samples in papers_data:
+        if not passages or not samples:
+            continue
+        retriever = HybridRAGRetriever(
+            passages,
+            enable_dense=needs_dense,
+            enable_reranker=needs_rerank,
+        )
+        for sample in samples:
+            for mode in modes:
+                start = time.perf_counter()
+                results = retriever.retrieve(sample.question, mode=mode, top_k=top_k)
+                total_ms = (time.perf_counter() - start) * 1000.0
+
+                hit, rr = compute_query_metrics(
+                    [r.passage.text for r in results], sample.evidences
+                )
+                bucket = totals[mode]
+                bucket["hits"] += hit
+                bucket["rr"] += rr
+                bucket["ms"] += total_ms
+                bucket["queries"] += 1
+
+    metrics: list[EvalMetrics] = []
+    for mode in modes:
+        bucket = totals[mode]
+        n_queries = int(bucket["queries"])
+        metrics.append(
+            EvalMetrics(
+                mode=mode,
+                num_queries=n_queries,
+                recall_at_k=(bucket["hits"] / n_queries) if n_queries else 0.0,
+                mrr=(bucket["rr"] / n_queries) if n_queries else 0.0,
+                mean_latency_ms=(bucket["ms"] / n_queries) if n_queries else 0.0,
+            )
+        )
+    return metrics
+
+
 def evaluate_mode(
     papers_data: Sequence[tuple[list[Passage], list[QASample]]],
     mode: RetrievalMode,
@@ -44,37 +102,14 @@ def evaluate_mode(
     enable_dense: bool = True,
     enable_reranker: bool = True,
 ) -> EvalMetrics:
-    """Run per-paper retrieval evaluation for a given retrieval mode."""
-    total_queries = 0
-    total_hits = 0
-    total_rr = 0.0
-    total_ms = 0.0
+    """Run per-paper retrieval evaluation for a single mode.
 
-    for passages, samples in papers_data:
-        if not passages or not samples:
-            continue
-        retriever = HybridRAGRetriever(
-            passages,
-            enable_dense=enable_dense,
-            enable_reranker=enable_reranker,
-        )
-        for sample in samples:
-            start = time.perf_counter()
-            results = retriever.retrieve(sample.question, mode=mode, top_k=top_k)
-            total_ms += (time.perf_counter() - start) * 1000.0
-
-            hit, rr = compute_query_metrics([r.passage.text for r in results], sample.evidences)
-            total_hits += hit
-            total_rr += rr
-            total_queries += 1
-
-    return EvalMetrics(
-        mode=mode,
-        num_queries=total_queries,
-        recall_at_k=(total_hits / total_queries) if total_queries else 0.0,
-        mrr=(total_rr / total_queries) if total_queries else 0.0,
-        mean_latency_ms=(total_ms / total_queries) if total_queries else 0.0,
-    )
+    Kept for backward compatibility; delegates to :func:`evaluate_modes`.
+    The ``enable_dense``/``enable_reranker`` flags are derived from
+    ``mode`` (as in ``evaluate_modes``), so explicit values that conflict
+    with the mode are ignored.
+    """
+    return evaluate_modes(papers_data, [mode], top_k=top_k)[0]
 
 
 def main() -> None:
