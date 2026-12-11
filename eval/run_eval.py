@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 from src.ingest import (
     Passage,
@@ -41,6 +43,7 @@ def evaluate_modes(
     papers_data: Sequence[tuple[list[Passage], list[QASample]]],
     modes: Sequence[RetrievalMode],
     top_k: int = 5,
+    failure_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[EvalMetrics]:
     """Run per-paper retrieval evaluation for several modes on shared retrievers.
 
@@ -48,6 +51,9 @@ def evaluate_modes(
     requested mode needs them) and reused for every mode, avoiding the
     repeated passage encoding that per-mode evaluation would incur.
     Latency is query-only; index build time is excluded.
+
+    When ``failure_sink`` is provided it is called once per missed query
+    (no hit in top_k) with a dict describing the miss, for error analysis.
     """
     needs_dense = any(m != "bm25" for m in modes)
     needs_rerank = "hybrid_rerank" in modes
@@ -73,6 +79,19 @@ def evaluate_modes(
                 hit, rr = compute_query_metrics(
                     [r.passage.text for r in results], sample.evidences
                 )
+                if hit == 0 and failure_sink is not None:
+                    failure_sink(
+                        {
+                            "mode": mode,
+                            "paper_id": sample.paper_id,
+                            "question": sample.question,
+                            "retrieved_paragraph_ids": [
+                                r.passage.paragraph_id for r in results
+                            ],
+                            "retrieved_texts": [r.passage.text for r in results],
+                            "evidences": list(sample.evidences),
+                        }
+                    )
                 bucket = totals[mode]
                 bucket["hits"] += hit
                 bucket["rr"] += rr
@@ -127,7 +146,38 @@ def main() -> None:
         action="store_true",
         help="Run offline smoke evaluation using the built-in deterministic fixture.",
     )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Torch CPU thread count (heavily affects dense/rerank latency).",
+    )
+    parser.add_argument(
+        "--dump-failures",
+        default=None,
+        metavar="PATH",
+        help="Write one JSON line per missed query to PATH for error analysis.",
+    )
     args = parser.parse_args()
+
+    if args.threads is not None:
+        import torch
+
+        torch.set_num_threads(args.threads)
+
+    failure_sink: Callable[[dict[str, Any]], None] | None = None
+    failures_fh = None
+    if args.dump_failures is not None:
+
+        def _sink(record: dict[str, Any]) -> None:
+            nonlocal failures_fh
+            if failures_fh is None:
+                failures_fh = open(args.dump_failures, "w", encoding="utf-8")
+            failures_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        failure_sink = _sink
+        # Create/truncate eagerly so the path exists even with zero misses.
+        failures_fh = open(args.dump_failures, "w", encoding="utf-8")
 
     if args.demo_local:
         raw_papers = build_demo_papers()
@@ -138,19 +188,15 @@ def main() -> None:
         (extract_passages_from_paper(p), extract_qa_samples_from_paper(p)) for p in raw_papers
     ]
 
-    needs_dense = any(m != "bm25" for m in args.modes)
-    needs_rerank = "hybrid_rerank" in args.modes
+    metrics = evaluate_modes(
+        papers_data, args.modes, top_k=args.top_k, failure_sink=failure_sink
+    )
+    if failures_fh is not None:
+        failures_fh.close()
 
     print("| Mode | Queries | Recall@{} | MRR | Mean Latency (ms) |".format(args.top_k))
     print("| :--- | :---: | :---: | :---: | :---: |")
-    for mode in args.modes:
-        m = evaluate_mode(
-            papers_data,
-            mode=mode,
-            top_k=args.top_k,
-            enable_dense=needs_dense,
-            enable_reranker=needs_rerank,
-        )
+    for m in metrics:
         print(
             f"| `{m.mode}` | {m.num_queries} | {m.recall_at_k:.4f} | {m.mrr:.4f} | {m.mean_latency_ms:.2f} |"
         )
