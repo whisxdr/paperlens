@@ -1,0 +1,42 @@
+"""Streamlit interactive UI for PaperLens Hybrid RAG."""
+
+from __future__ import annotations
+
+import os
+import urllib.request
+import json
+
+import streamlit as st
+
+API_URL = os.getenv("PAPERLENS_API_URL", "http://127.0.0.1:8000")
+
+st.set_page_config(page_title="PaperLens — Hybrid RAG", layout="wide")
+st.title("PaperLens: Scientific Paper Hybrid RAG")
+
+mode = st.selectbox("Retrieval Mode", ["bm25", "dense", "hybrid_rrf", "hybrid_rerank"])
+top_k = st.slider("Top-K Passages", min_value=1, max_value=10, value=5)
+question = st.text_input("Ask a question about the indexed papers:")
+
+if st.button("Search & Answer") and question.strip():
+    payload = json.dumps(
+        {"question": question, "mode": mode, "top_k": top_k, "extractive_only": True}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url=f"{API_URL}/query",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    st.subheader("Grounded Answer")
+    st.write(data["answer"])
+    st.caption(
+        f"Latency: {data['latency_ms']} ms | Citations Valid: {data['citations_valid']} | Abstained: {data['abstained']}"
+    )
+
+    st.subheader("Retrieved Evidence Passages")
+    for p in data["passages"]:
+        with st.expander(f"[{p['paragraph_id']}] {p['section_name']} (score={p['score']})"):
+            st.write(p["text"])
