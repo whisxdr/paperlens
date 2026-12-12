@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import string
+import sys
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -17,9 +18,9 @@ from src.ingest import (
     Passage,
     QASample,
     build_demo_papers,
-    extract_passages_from_paper,
-    extract_qa_samples_from_paper,
-    load_qasper_subset,
+    build_papers_data,
+    load_chunking_tokenizer,
+    load_qasper_papers,
 )
 from src.retriever import HybridRAGRetriever, RetrievalMode
 
@@ -31,6 +32,12 @@ class EvalMetrics:
     ``recall_at_k`` is kept for compatibility but is Hit@k: the fraction of
     queries with at least one gold evidence paragraph in the top-k results.
     ``evidence_recall_at_k`` is the mean fraction of gold paragraphs retrieved.
+
+    The primary metrics match only a *full* evidence paragraph hit: a chunk
+    must contain the whole gold evidence, or be an unsplit paragraph that is
+    itself contained in the evidence. The ``chunk_*`` metrics keep the
+    lenient matcher (any >=40-char fragment of the evidence) so a truncated
+    chunk can be reported separately instead of inflating Hit@k.
     """
 
     mode: str
@@ -39,16 +46,25 @@ class EvalMetrics:
     mrr: float
     mean_latency_ms: float
     evidence_recall_at_k: float = 0.0
+    chunk_hit_at_k: float = 0.0
+    chunk_mrr: float = 0.0
+    chunk_evidence_recall_at_k: float = 0.0
 
 
 @dataclass(frozen=True)
 class AnswerMetrics:
     """Aggregate answer-quality metrics for one mode.
 
-    ``token_f1`` is the mean SQuAD-style token F1 over questions with
-    free-form references; ``yes_no_accuracy`` is computed only over questions
-    with a yes/no reference. ``abstention_rate`` is the share of answers where
-    the generator abstained.
+    ``token_f1`` is the mean SQuAD-style token F1 over answerable questions
+    with free-form references; ``yes_no_accuracy`` is computed only over
+    answerable questions with a yes/no reference. ``abstention_rate`` is the
+    share of answers where the generator abstained.
+
+    ``unanswerable_abstention_recall`` is the share of questions annotated
+    unanswerable where the generator correctly abstained;
+    ``answerable_abstention_rate`` is the share of answerable questions where
+    it wrongly abstained; ``answerability_accuracy`` is the share of
+    questions whose abstention decision matched the annotation.
     """
 
     mode: str
@@ -57,6 +73,11 @@ class AnswerMetrics:
     yes_no_accuracy: float
     yes_no_questions: int
     abstention_rate: float
+    answerable_questions: int = 0
+    unanswerable_questions: int = 0
+    answerable_abstention_rate: float = 0.0
+    unanswerable_abstention_recall: float = 0.0
+    answerability_accuracy: float = 0.0
 
 
 _MIN_PARTIAL_MATCH_CHARS = 40
@@ -75,56 +96,117 @@ def _normalize_text(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
-def _evidence_matches(chunk: str, evidence: str) -> bool:
-    """Whether a retrieved chunk matches one gold evidence string.
-
-    A gold paragraph contained in the chunk is a match. The reverse direction
-    (a truncated chunk inside the gold paragraph) only counts for chunks long
-    enough to be real content: heading-only chunks such as "Introduction" are
-    a prefix of nearly every paragraph and would otherwise score as hits.
-    """
-    chunk_n = _normalize_text(chunk)
+def _normalized_evidence_text(evidence: str) -> str:
+    """Normalize gold evidence, dropping QASPER's float metadata prefix."""
     ev_n = _normalize_text(evidence)
     if ev_n.startswith(_FLOAT_EVIDENCE_PREFIX):
         ev_n = ev_n[len(_FLOAT_EVIDENCE_PREFIX) :]
+    return ev_n
+
+
+def _chunk_text(item: str | Passage) -> str:
+    return item.text if isinstance(item, Passage) else item
+
+
+def _is_complete_paragraph(item: str | Passage) -> bool:
+    """Texts are treated as whole paragraphs; passages report their own split."""
+    return item.is_complete_paragraph if isinstance(item, Passage) else True
+
+
+def _evidence_matches(item: str | Passage, evidence: str) -> bool:
+    """Whether a retrieved chunk is a full hit for one gold evidence string.
+
+    A gold paragraph contained in the chunk is always a match. The reverse
+    direction (a truncated chunk inside the gold paragraph) only counts when
+    the chunk is an entire unsplit paragraph: a part of a split paragraph may
+    be missing the answer-bearing text, and heading-only chunks such as
+    "Introduction" are a prefix of nearly every paragraph.
+    """
+    chunk_n = _normalize_text(_chunk_text(item))
+    ev_n = _normalized_evidence_text(evidence)
     if not chunk_n or not ev_n:
         return False
     if ev_n in chunk_n:
         return True
-    return len(chunk_n) >= _MIN_PARTIAL_MATCH_CHARS and chunk_n in ev_n
+    return (
+        _is_complete_paragraph(item)
+        and len(chunk_n) >= _MIN_PARTIAL_MATCH_CHARS
+        and chunk_n in ev_n
+    )
+
+
+def _chunk_matches(chunk: str, evidence: str) -> bool:
+    """Lenient chunk-level match: full evidence, or a >=40-char fragment."""
+    chunk_n = _normalize_text(chunk)
+    ev_n = _normalized_evidence_text(evidence)
+    if not chunk_n or not ev_n:
+        return False
+    return ev_n in chunk_n or (
+        len(chunk_n) >= _MIN_PARTIAL_MATCH_CHARS and chunk_n in ev_n
+    )
 
 
 def compute_query_metrics(
-    retrieved_texts: Sequence[str], evidences: Sequence[str]
+    retrieved: Sequence[str | Passage], evidences: Sequence[str]
 ) -> tuple[int, float]:
-    """Return (hit_at_k, reciprocal_rank) for a single query.
+    """Return (hit_at_k, reciprocal_rank) using full-paragraph matching.
 
     Empty or whitespace-only evidence never matches.
     """
     gold = _normalized_evidence(evidences)
     if not gold:
         return 0, 0.0
-    for rank, chunk in enumerate(retrieved_texts, start=1):
+    for rank, chunk in enumerate(retrieved, start=1):
         if any(_evidence_matches(chunk, ev) for ev in gold):
             return 1, 1.0 / rank
     return 0, 0.0
 
 
-def compute_evidence_recall(
+def compute_chunk_query_metrics(
     retrieved_texts: Sequence[str], evidences: Sequence[str]
+) -> tuple[int, float]:
+    """Return (chunk_hit_at_k, chunk_reciprocal_rank) for a single query.
+
+    Lenient companion to :func:`compute_query_metrics`: a truncated chunk
+    that is a substantial fragment of the gold evidence still counts.
+    """
+    gold = _normalized_evidence(evidences)
+    if not gold:
+        return 0, 0.0
+    for rank, chunk in enumerate(retrieved_texts, start=1):
+        if any(_chunk_matches(chunk, ev) for ev in gold):
+            return 1, 1.0 / rank
+    return 0, 0.0
+
+
+def compute_evidence_recall(
+    retrieved: Sequence[str | Passage], evidences: Sequence[str]
 ) -> float:
-    """Return the fraction of gold evidence strings found in the retrieved texts."""
+    """Return the fraction of gold evidence strings fully retrieved."""
     gold = _normalized_evidence(evidences)
     if not gold:
         return 0.0
     found = sum(
-        1 for ev in gold if any(_evidence_matches(chunk, ev) for chunk in retrieved_texts)
+        1 for ev in gold if any(_evidence_matches(chunk, ev) for chunk in retrieved)
+    )
+    return found / len(gold)
+
+
+def compute_chunk_evidence_recall(
+    retrieved_texts: Sequence[str], evidences: Sequence[str]
+) -> float:
+    """Return the fraction of gold evidence strings matched at chunk level."""
+    gold = _normalized_evidence(evidences)
+    if not gold:
+        return 0.0
+    found = sum(
+        1 for ev in gold if any(_chunk_matches(chunk, ev) for chunk in retrieved_texts)
     )
     return found / len(gold)
 
 
 def compute_sample_evidence_recall(
-    retrieved_texts: Sequence[str], sample: QASample
+    retrieved: Sequence[str | Passage], sample: QASample
 ) -> float:
     """Evidence recall against the best-matching answer annotation.
 
@@ -135,7 +217,18 @@ def compute_sample_evidence_recall(
     """
     groups = [group for group in sample.evidence_groups if group] or [sample.evidences]
     return max(
-        (compute_evidence_recall(retrieved_texts, group) for group in groups),
+        (compute_evidence_recall(retrieved, group) for group in groups),
+        default=0.0,
+    )
+
+
+def compute_sample_chunk_evidence_recall(
+    retrieved_texts: Sequence[str], sample: QASample
+) -> float:
+    """Chunk-level evidence recall against the best annotation group."""
+    groups = [group for group in sample.evidence_groups if group] or [sample.evidences]
+    return max(
+        (compute_chunk_evidence_recall(retrieved_texts, group) for group in groups),
         default=0.0,
     )
 
@@ -205,7 +298,16 @@ def evaluate_modes(
     needs_rerank = "hybrid_rerank" in modes
 
     totals: dict[str, dict[str, float]] = {
-        mode: {"queries": 0.0, "hits": 0.0, "rr": 0.0, "ms": 0.0, "ev_recall": 0.0}
+        mode: {
+            "queries": 0.0,
+            "hits": 0.0,
+            "rr": 0.0,
+            "ms": 0.0,
+            "ev_recall": 0.0,
+            "chunk_hits": 0.0,
+            "chunk_rr": 0.0,
+            "chunk_ev_recall": 0.0,
+        }
         for mode in modes
     }
 
@@ -219,6 +321,10 @@ def evaluate_modes(
             enable_reranker=needs_rerank,
         )
         for sample in samples:
+            # Unanswerable questions have no gold evidence, so they would
+            # count as guaranteed misses; they belong to answer metrics only.
+            if sample.unanswerable:
+                continue
             for mode in modes:
                 if mode not in warmed:
                     # The first call per mode pays lazy model loading; keep it
@@ -229,11 +335,19 @@ def evaluate_modes(
                 results = retriever.retrieve(sample.question, mode=mode, top_k=top_k)
                 total_ms = (time.perf_counter() - start) * 1000.0
 
+                retrieved_passages = [r.passage for r in results]
+                retrieved_texts = [p.text for p in retrieved_passages]
                 hit, rr = compute_query_metrics(
-                    [r.passage.text for r in results], sample.evidences
+                    retrieved_passages, sample.evidences
+                )
+                chunk_hit, chunk_rr = compute_chunk_query_metrics(
+                    retrieved_texts, sample.evidences
                 )
                 ev_recall = compute_sample_evidence_recall(
-                    [r.passage.text for r in results], sample
+                    retrieved_passages, sample
+                )
+                chunk_ev_recall = compute_sample_chunk_evidence_recall(
+                    retrieved_texts, sample
                 )
                 if hit == 0 and failure_sink is not None:
                     failure_sink(
@@ -241,10 +355,11 @@ def evaluate_modes(
                             "mode": mode,
                             "paper_id": sample.paper_id,
                             "question": sample.question,
+                            "chunk_hit": chunk_hit,
                             "retrieved_paragraph_ids": [
                                 r.passage.paragraph_id for r in results
                             ],
-                            "retrieved_texts": [r.passage.text for r in results],
+                            "retrieved_texts": retrieved_texts,
                             "evidences": list(sample.evidences),
                             "evidence_groups": [
                                 list(group) for group in sample.evidence_groups
@@ -256,6 +371,9 @@ def evaluate_modes(
                 bucket["rr"] += rr
                 bucket["ms"] += total_ms
                 bucket["ev_recall"] += ev_recall
+                bucket["chunk_hits"] += chunk_hit
+                bucket["chunk_rr"] += chunk_rr
+                bucket["chunk_ev_recall"] += chunk_ev_recall
                 bucket["queries"] += 1
 
     metrics: list[EvalMetrics] = []
@@ -270,6 +388,13 @@ def evaluate_modes(
                 mrr=(bucket["rr"] / n_queries) if n_queries else 0.0,
                 mean_latency_ms=(bucket["ms"] / n_queries) if n_queries else 0.0,
                 evidence_recall_at_k=(bucket["ev_recall"] / n_queries) if n_queries else 0.0,
+                chunk_hit_at_k=(bucket["chunk_hits"] / n_queries) if n_queries else 0.0,
+                chunk_mrr=(bucket["chunk_rr"] / n_queries) if n_queries else 0.0,
+                chunk_evidence_recall_at_k=(
+                    bucket["chunk_ev_recall"] / n_queries
+                )
+                if n_queries
+                else 0.0,
             )
         )
     return metrics
@@ -292,19 +417,26 @@ def evaluate_answers(
     mode: RetrievalMode = "bm25",
     top_k: int = 5,
     generator: GroundedGenerator | None = None,
+    use_extractive: bool = True,
 ) -> AnswerMetrics:
     """Score generated answers against QASPER references.
 
-    Offline by default: with no LLM endpoint configured the generator's
-    extractive fallback is measured, so no network or models are required.
-    A generator with ``base_url`` set is called normally instead.
+    ``use_extractive`` selects the generation path explicitly: the default
+    measures the offline extractive fallback (no network or models), while
+    ``False`` calls the configured LLM even when a generator with a
+    ``base_url`` is passed. Answerability is scored separately: abstention on
+    unanswerable questions is a success, abstention on answerable ones is not.
     """
     generator = generator or GroundedGenerator()
-    use_extractive = not generator.base_url
     f1_scores: list[float] = []
     yes_no_correct = 0
     yes_no_total = 0
     abstentions = 0
+    answerable_total = 0
+    answerable_abstained = 0
+    unanswerable_total = 0
+    unanswerable_abstained = 0
+    answerability_correct = 0
     num_questions = 0
 
     for passages, samples in papers_data:
@@ -322,8 +454,20 @@ def evaluate_answers(
             )
             prediction = strip_citations(response.answer)
             num_questions += 1
-            if response.validation.abstained:
+            abstained = response.validation.abstained
+            if abstained:
                 abstentions += 1
+            if abstained == sample.unanswerable:
+                answerability_correct += 1
+            if sample.unanswerable:
+                unanswerable_total += 1
+                if abstained:
+                    unanswerable_abstained += 1
+                # References are empty by construction; never score them.
+                continue
+            answerable_total += 1
+            if abstained:
+                answerable_abstained += 1
             if sample.free_form_answers:
                 f1_scores.append(best_token_f1(prediction, sample.free_form_answers))
             gold_yes_no = {normalize_yes_no(v) for v in sample.yes_no_answers} - {None}
@@ -339,6 +483,21 @@ def evaluate_answers(
         yes_no_accuracy=(yes_no_correct / yes_no_total) if yes_no_total else 0.0,
         yes_no_questions=yes_no_total,
         abstention_rate=(abstentions / num_questions) if num_questions else 0.0,
+        answerable_questions=answerable_total,
+        unanswerable_questions=unanswerable_total,
+        answerable_abstention_rate=(
+            answerable_abstained / answerable_total
+        )
+        if answerable_total
+        else 0.0,
+        unanswerable_abstention_recall=(
+            unanswerable_abstained / unanswerable_total
+        )
+        if unanswerable_total
+        else 0.0,
+        answerability_accuracy=(answerability_correct / num_questions)
+        if num_questions
+        else 0.0,
     )
 
 
@@ -373,8 +532,27 @@ def main() -> None:
         "--answer-metrics",
         action="store_true",
         help=(
-            "Also score answer quality (token F1, yes/no accuracy, abstention) "
-            "for the first --modes entry, using the extractive generator offline."
+            "Also score answer quality (token F1, yes/no accuracy, abstention, "
+            "answerability) for the first --modes entry."
+        ),
+    )
+    parser.add_argument(
+        "--answer-eval",
+        choices=["extractive", "llm"],
+        default="extractive",
+        help=(
+            "Generation path for --answer-metrics: the offline extractive "
+            "fallback (default) or the configured LLM endpoint."
+        ),
+    )
+    parser.add_argument(
+        "--tokenizer",
+        choices=["auto", "off"],
+        default="auto",
+        help=(
+            "Chunk long paragraphs by the embedding tokenizer's token limit "
+            "when it is cached locally ('auto'), or use the character "
+            "heuristic ('off')."
         ),
     )
     args = parser.parse_args()
@@ -385,17 +563,37 @@ def main() -> None:
 
         torch.set_num_threads(args.threads)
 
+    if args.answer_metrics and args.answer_eval == "llm" and not GroundedGenerator().base_url:
+        parser.error("--answer-eval llm requires LLM_BASE_URL to be configured.")
+
+    tokenizer = None
+    if args.tokenizer == "auto":
+        tokenizer = load_chunking_tokenizer()
+        if tokenizer is None:
+            print(
+                "Chunking: tokenizer unavailable offline; using the character heuristic.",
+                file=sys.stderr,
+            )
+        else:
+            # Record what was actually selected: benchmark chunk boundaries
+            # depend on this tokenizer, so runs are not comparable across
+            # different local caches.
+            print(
+                f"Chunking: using tokenizer {getattr(tokenizer, 'name_or_path', '<unknown>')} "
+                "from the local cache.",
+                file=sys.stderr,
+            )
+
     failure_sink: Callable[[dict[str, Any]], None] | None = None
     failures_fh = None
 
     if args.demo_local:
-        raw_papers = build_demo_papers()
+        papers_data = build_papers_data(build_demo_papers(), tokenizer=tokenizer)
     else:
-        raw_papers, _, _ = load_qasper_subset(split="validation", max_papers=args.num_papers)
-
-    papers_data = [
-        (extract_passages_from_paper(p), extract_qa_samples_from_paper(p)) for p in raw_papers
-    ]
+        papers_data = build_papers_data(
+            load_qasper_papers(split="validation", max_papers=args.num_papers),
+            tokenizer=tokenizer,
+        )
 
     if args.dump_failures is not None:
         # Create/truncate eagerly so the path exists even with zero misses.
@@ -416,28 +614,41 @@ def main() -> None:
             failures_fh.close()
 
     print(
-        "| Mode | Queries | Hit@{} | Evidence Recall@{} | MRR | Mean Latency (ms) |".format(
-            args.top_k, args.top_k
+        "| Mode | Queries | Hit@{} | Ev Recall@{} | MRR | Chunk Hit@{} | Chunk Ev Recall@{} | Chunk MRR | Mean Latency (ms) |".format(
+            args.top_k, args.top_k, args.top_k, args.top_k
         )
     )
-    print("| :--- | :---: | :---: | :---: | :---: | :---: |")
+    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for m in metrics:
         print(
             f"| `{m.mode}` | {m.num_queries} | {m.recall_at_k:.4f} "
-            f"| {m.evidence_recall_at_k:.4f} | {m.mrr:.4f} | {m.mean_latency_ms:.2f} |"
+            f"| {m.evidence_recall_at_k:.4f} | {m.mrr:.4f} "
+            f"| {m.chunk_hit_at_k:.4f} | {m.chunk_evidence_recall_at_k:.4f} "
+            f"| {m.chunk_mrr:.4f} | {m.mean_latency_ms:.2f} |"
         )
 
     if args.answer_metrics:
-        answer_metrics = evaluate_answers(papers_data, mode=args.modes[0], top_k=args.top_k)
+        answer_metrics = evaluate_answers(
+            papers_data,
+            mode=args.modes[0],
+            top_k=args.top_k,
+            use_extractive=args.answer_eval == "extractive",
+        )
         print()
         print(
-            "| Mode | Questions | Token F1 | Yes/No Accuracy | Yes/No Questions | Abstention Rate |"
+            "| Mode | Questions | Token F1 | Yes/No Accuracy | Yes/No Questions "
+            "| Abstention Rate | Answerable Abstain | Unanswerable Recall | Answerability Accuracy |"
         )
-        print("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        print(
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+        )
         print(
             f"| `{answer_metrics.mode}` | {answer_metrics.num_questions} "
             f"| {answer_metrics.token_f1:.4f} | {answer_metrics.yes_no_accuracy:.4f} "
-            f"| {answer_metrics.yes_no_questions} | {answer_metrics.abstention_rate:.4f} |"
+            f"| {answer_metrics.yes_no_questions} | {answer_metrics.abstention_rate:.4f} "
+            f"| {answer_metrics.answerable_abstention_rate:.4f} "
+            f"| {answer_metrics.unanswerable_abstention_recall:.4f} "
+            f"| {answer_metrics.answerability_accuracy:.4f} |"
         )
 
 

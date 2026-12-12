@@ -28,6 +28,7 @@ from src.ingest import (
     Passage,
     build_demo_papers,
     extract_passages_from_paper,
+    load_chunking_tokenizer,
     load_papers_jsonl,
 )
 from src.retriever import HybridRAGRetriever, RetrievalMode
@@ -111,8 +112,10 @@ def _init_default_retriever() -> HybridRAGRetriever:
     raw_papers = load_papers_jsonl(papers_path) if papers_path else build_demo_papers()
 
     passages: list[Passage] = []
+    # Best-effort: chunk by the embedding tokenizer when it is cached locally.
+    tokenizer = load_chunking_tokenizer()
     for paper in raw_papers:
-        passages.extend(extract_passages_from_paper(paper))
+        passages.extend(extract_passages_from_paper(paper, tokenizer=tokenizer))
     if not passages:
         raise RuntimeError(
             "No passages found in the corpus; check PAPERLENS_PAPERS_PATH."
