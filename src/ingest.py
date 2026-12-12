@@ -38,8 +38,8 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
     Returns:
         Ordered list of non-empty Passage objects with deterministic IDs.
     """
-    paper_id = str(paper.get("id", "unknown"))
-    paper_title = str(paper.get("title", "")).strip()
+    paper_id = str(paper.get("id") or "unknown")
+    paper_title = str(paper.get("title") or "").strip()
     full_text = paper.get("full_text") or {}
     section_names = full_text.get("section_name") or []
     section_paragraphs = full_text.get("paragraphs") or []
@@ -51,7 +51,7 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
             if sec_idx < len(section_names) and section_names[sec_idx]
             else f"Section {sec_idx + 1}"
         )
-        for p_idx, raw_text in enumerate(para_list):
+        for p_idx, raw_text in enumerate(para_list or []):
             if raw_text is None:
                 continue
             cleaned = str(raw_text).strip()
@@ -72,7 +72,7 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
 
 def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
     """Extract questions that have non-empty ground-truth evidence."""
-    paper_id = str(paper.get("id", "unknown"))
+    paper_id = str(paper.get("id") or "unknown")
     qas = paper.get("qas") or {}
     questions = qas.get("question") or []
     question_ids = qas.get("question_id") or []
@@ -80,17 +80,27 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
 
     samples: list[QASample] = []
     for idx, question in enumerate(questions):
-        q_text = str(question).strip()
+        q_text = str(question or "").strip()
         if not q_text or idx >= len(answers_list):
             continue
-        q_id = str(question_ids[idx]) if idx < len(question_ids) else f"{paper_id}::q{idx}"
+        q_id = (
+            str(question_ids[idx] or f"{paper_id}::q{idx}")
+            if idx < len(question_ids)
+            else f"{paper_id}::q{idx}"
+        )
         ans_group = answers_list[idx] or {}
+        if not isinstance(ans_group, dict):
+            continue
         raw_answers = ans_group.get("answer") or []
 
         evidence_set: list[str] = []
         seen: set[str] = set()
         for ans in raw_answers:
+            if not isinstance(ans, dict):
+                continue
             for ev in ans.get("evidence") or []:
+                if ev is None:
+                    continue
                 ev_clean = str(ev).strip()
                 if ev_clean and ev_clean not in seen:
                     seen.add(ev_clean)

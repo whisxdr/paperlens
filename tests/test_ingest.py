@@ -36,6 +36,39 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(len(passages), 1)
         self.assertEqual(passages[0].text, "Real text.")
 
+    def test_extract_passages_handles_null_metadata_and_sections(self) -> None:
+        paper = {
+            "id": None,
+            "title": None,
+            "full_text": {
+                "section_name": [None],
+                "paragraphs": [None, ["Real text."]],
+            },
+        }
+        passages = extract_passages_from_paper(paper)
+        self.assertEqual([p.text for p in passages], ["Real text."])
+        self.assertEqual(passages[0].paper_id, "unknown")
+        self.assertEqual(passages[0].paper_title, "")
+        self.assertEqual(passages[0].section_name, "Section 2")
+
+    def test_extract_qa_samples_skips_null_entries(self) -> None:
+        paper = {
+            "id": "p1",
+            "qas": {
+                "question_id": ["q1", None],
+                "question": [None, "Real question?"],
+                "answers": [
+                    {"answer": [None]},
+                    {"answer": [{"evidence": [None, "Gold passage."]}]},
+                ],
+            },
+        }
+        samples = extract_qa_samples_from_paper(paper)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0].question, "Real question?")
+        self.assertEqual(samples[0].question_id, "p1::q1")
+        self.assertEqual(samples[0].evidences, ("Gold passage.",))
+
     def test_load_papers_jsonl_skips_blank_lines(self) -> None:
         paper = build_demo_papers()[0]
         with tempfile.TemporaryDirectory() as tmp:
