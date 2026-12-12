@@ -18,7 +18,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 20s
+      # First boot with dense/rerank enabled downloads ~1.2 GB of weights;
+      # a short start period would mark the API unhealthy and block the UI.
+      start_period: 300s
   ui:
     build: .
     command: streamlit run app.py --server.port 8501 --server.address 0.0.0.0

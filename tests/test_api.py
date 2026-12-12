@@ -6,19 +6,34 @@ import unittest
 from unittest.mock import patch
 
 
+def _test_env() -> dict[str, str]:
+    """Deterministic API environment: no dense/reranker models, no LLM."""
+    return {
+        "PAPERLENS_ENABLE_DENSE": "",
+        "PAPERLENS_ENABLE_RERANKER": "",
+        "LLM_BASE_URL": "",
+    }
+
+
 def _load_api_module():
-    """Reload src.api with dense/reranker explicitly disabled for determinism."""
-    with patch.dict(
-        os.environ,
-        {
-            "PAPERLENS_ENABLE_DENSE": "",
-            "PAPERLENS_ENABLE_RERANKER": "",
-            "LLM_BASE_URL": "",
-        },
-    ):
+    """Reload src.api and force lazy retriever init under a deterministic env."""
+    with patch.dict(os.environ, _test_env()):
         import src.api as api_module
 
-        return importlib.reload(api_module)
+        api_module = importlib.reload(api_module)
+        api_module._get_retriever()
+        return api_module
+
+
+class TestAPILazyInitialization(unittest.TestCase):
+    def test_retriever_is_initialized_on_first_use(self) -> None:
+        with patch.dict(os.environ, _test_env()):
+            import src.api as api_module
+
+            module = importlib.reload(api_module)
+            self.assertIsNone(module._RETRIEVER)
+            self.assertIsNotNone(module._get_retriever())
+            self.assertIs(module._get_retriever(), module._RETRIEVER)
 
 
 class TestAPI(unittest.TestCase):

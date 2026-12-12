@@ -51,7 +51,7 @@ top_k = st.slider("Top-K Passages", min_value=1, max_value=10, value=5)
 llm_configured = health.get("llm_configured") if health else None
 extractive_only = st.checkbox(
     "Extractive only (cite the top passage, no LLM)",
-    value=True,
+    value=llm_configured is not True,
     disabled=llm_configured is False,
     help=(
         "No LLM endpoint is configured, so answers are extractive."

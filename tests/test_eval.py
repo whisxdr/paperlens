@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import unittest
 
-from eval.run_eval import compute_query_metrics, evaluate_mode, evaluate_modes
+from eval.run_eval import (
+    compute_evidence_recall,
+    compute_query_metrics,
+    evaluate_mode,
+    evaluate_modes,
+)
 from src.ingest import (
     build_demo_papers,
     extract_passages_from_paper,
@@ -45,6 +50,24 @@ class TestEvaluateModes(unittest.TestCase):
     def test_empty_evidence_never_matches(self) -> None:
         hit, rr = compute_query_metrics(["some passage"], [""])
         self.assertEqual((hit, rr), (0, 0.0))
+
+    def test_heading_only_chunk_is_not_a_hit(self) -> None:
+        hit, rr = compute_query_metrics(
+            ["Introduction"], ["Introduction We propose a novel transformer."]
+        )
+        self.assertEqual((hit, rr), (0, 0.0))
+
+    def test_matching_ignores_case_and_whitespace(self) -> None:
+        hit, rr = compute_query_metrics(
+            ["  We  PROPOSE a Transformer "], ["we propose a transformer"]
+        )
+        self.assertEqual((hit, rr), (1, 1.0))
+
+    def test_evidence_recall_ignores_heading_only_chunks(self) -> None:
+        recall = compute_evidence_recall(
+            ["Introduction"], ["Introduction We propose a novel transformer."]
+        )
+        self.assertEqual(recall, 0.0)
 
     def test_evidence_recall_counts_gold_paragraphs(self) -> None:
         (metrics,) = evaluate_modes(_demo_papers_data(), ["bm25"], top_k=5)

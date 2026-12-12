@@ -2,7 +2,7 @@
 
 **PaperLens** is an end-to-end, framework-free Retrieval-Augmented Generation (RAG) system and evaluation harness built on the [`allenai/qasper`](https://huggingface.co/datasets/allenai/qasper) scientific NLP paper dataset.
 
-Instead of wrapping black-box frameworks, PaperLens implements **paragraph-level chunking that preserves section metadata**, **BM25 sparse retrieval**, **BGE dense vector search (FAISS)**, **Reciprocal Rank Fusion (RRF)**, **Cross-Encoder reranking**, **citation-enforced generation**, and an **automated evaluation suite** from scratch.
+Instead of wrapping black-box frameworks, PaperLens implements **paragraph-level chunking that preserves section metadata**, **BM25 sparse retrieval**, **BGE dense vector search (FAISS)**, **Reciprocal Rank Fusion (RRF)**, **Cross-Encoder reranking**, **citation-validated generation with explicit abstention**, and an **automated evaluation suite** from scratch.
 
 ## Architecture
 
@@ -88,32 +88,34 @@ By default the API indexes the built-in 4-passage demo fixture. Set `PAPERLENS_P
 
 Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank --threads 4` on the first 100 `validation` papers of `allenai/qasper` (264 questions with ground-truth evidence). Latency is query-only (index build excluded), CPU-only with 4 torch threads; dense/rerank latencies are machine-dependent and the cross-encoder dominates.
 
-| Retrieval Mode | Queries | Hit@5 | MRR | Mean Latency (ms) | Notes |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| `bm25` (Baseline) | 264 | 0.5644 | 0.3355 | 0.24 | Strong on exact model/metric names; cheapest by far |
-| `dense` (`bge-small-en-v1.5`) | 264 | **0.6818** | **0.4319** | 23.80 | Best Hit@5 and MRR; wins the paraphrase-heavy questions BM25 misses |
-| `hybrid_rrf` (BM25 + Dense) | 264 | 0.6477 | 0.4228 | 21.80 | Between the two: recovers some BM25-only hits but dilutes dense's edge |
-| `hybrid_rerank` (+ `bge-reranker-base`) | 264 | 0.6136 | 0.3764 | 166008.89 | Cross-encoder *lowers* Hit@5 vs. dense on this slice and is expensive on CPU |
+| Retrieval Mode | Queries | Hit@5 | Evidence Recall@5 | MRR | Mean Latency (ms) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `bm25` (Baseline) | 264 | 0.5720 | 0.3725 | 0.3401 | 0.26 | Strong on exact model/metric names; cheapest by far |
+| `dense` (`bge-small-en-v1.5`) | 264 | **0.6856** | **0.4745** | **0.4383** | 29.03 | Best Hit@5, Evidence Recall and MRR; wins the paraphrase-heavy questions BM25 misses |
+| `hybrid_rrf` (BM25 + Dense) | 264 | 0.6553 | 0.4430 | 0.4309 | 27.17 | Between the two: recovers some BM25-only hits but dilutes dense's edge |
+| `hybrid_rerank` (+ `bge-reranker-base`) | 264 | 0.6250 | 0.4265 | 0.3816 | 11418.11 | Cross-encoder *lowers* every metric vs. dense on this slice and is far too slow on CPU |
 
-The table predates the Evidence Recall@K column; re-run the benchmark to populate it. `dense` beats `bm25` by +11.7 Hit@5 points; the cross-encoder reranker does not pay for itself here (it reorders the RRF top-20 and demotes gold passages), and its CPU cost makes it impractical without a GPU. The recorded 166 s/query reranker latency is an outlier from that run: re-measuring the rerank pipeline on a small 3-paper slice gave ~8.7 s/query (9 queries, Hit@5 0.8889, MRR 0.6481), still far too slow for interactive CPU use. Reranking could still help precision on a harder slice, but these numbers do not support the claim.
+`dense` beats `bm25` by +11.4 Hit@5 points and +10.2 Evidence Recall@5 points; `hybrid_rrf` lands between the two. The cross-encoder reranker does not pay for itself here (it reorders the RRF top-20 and demotes gold passages): it loses 6.1 Hit@5 points vs. `dense` while costing 11.4 s/query on CPU, impractical without a GPU. Reranking could still help precision on a harder slice or with a stronger cross-encoder, but these numbers do not support the claim.
 
 Re-run the benchmark anytime with the command above; update this table with the fresh numbers.
 
 ## Error analysis
 
-From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25, 84 dense, 93 hybrid_rrf, 102 hybrid_rerank; 39 questions missed by every mode):
+From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25, 84 dense, 93 hybrid_rrf, 102 hybrid_rerank; 39 questions missed by every mode; the dump predates the current matcher, so per-mode counts are off by a couple of queries):
 
 1. **Tables & figures (46 unique questions).** Gold evidence is often table content that text extraction flattens, e.g. *"What accuracy does the proposed system achieve?"* whose gold is `FLOAT SELECTED: Table 2: Main results on the DL-PS data.` The retrieved top-1 is a related method paragraph, never the table. Chunking cannot fix this without structured table extraction.
 2. **Multi-hop evidence (60 unique questions).** Questions like *"did they use a crowdsourcing platform for manual annotations?"* carry 3 gold paragraphs spread across sections; Top-5 retrieval rarely returns all of them, and Hit@5 counts a query as a hit only if one evidence paragraph appears.
-3. **Lexical vs. semantic mismatch.** *"What predictive model do they build?"* is missed by all modes: BM25 matches the paper's topic words while the gold paragraph (`logistic regression ... bag-of-words`) uses different vocabulary. Conversely, 15 questions are BM25-only misses that dense hits (e.g. *"What does KBQA abbreviate for"*), which is where dense's +11.7 Hit@5 points come from.
-4. **Reranker demotion.** `hybrid_rerank` loses 6.8 Hit@5 points vs. `dense`: the cross-encoder sometimes pushes a gold passage out of the top-5 that RRF had ranked inside it. The rerank gain would need a harder slice (where fused candidates are noisy) or a stronger cross-encoder to show.
-5. **Abstention calibration (generation, not retrieval).** The extractive fallback always cites the top-1 passage, so it never abstains; with the LLM path, `validate_citations` flags unsupported `[paragraph_id]` citations. A question whose evidence was never retrieved is exactly the case where the generator must abstain rather than cite a tangential passage.
+3. **Lexical vs. semantic mismatch.** *"What predictive model do they build?"* is missed by all modes: BM25 matches the paper's topic words while the gold paragraph (`logistic regression ... bag-of-words`) uses different vocabulary. Conversely, 15 questions are BM25-only misses that dense hits (e.g. *"What does KBQA abbreviate for"*), which is where dense's +11.4 Hit@5 points come from.
+4. **Reranker demotion.** `hybrid_rerank` loses 6.1 Hit@5 points vs. `dense`: the cross-encoder sometimes pushes a gold passage out of the top-5 that RRF had ranked inside it. The rerank gain would need a harder slice (where fused candidates are noisy) or a stronger cross-encoder to show.
+5. **Abstention calibration (generation, not retrieval).** BM25 now drops zero-score passages and the extractive fallback abstains when the top score is non-positive, so out-of-domain questions abstain in the default BM25 path. Dense and reranker scores still lack calibrated thresholds, so those modes can answer a tangential passage; with the LLM path, `validate_citations` flags unsupported `[paragraph_id]` citations.
 
 ## Limitations
 
 - **CPU-only latencies.** Dense and especially cross-encoder reranking are slow on CPU; the API defaults to BM25 so it starts without model downloads, and the neural modes must be enabled explicitly.
-- **Retrieval metrics are evidence-substring based.** QASPER gold evidence is matched as text against retrieved paragraphs (either direction), not by paragraph ID, so a paraphrase of the gold passage scores as a miss.
-- **No answer-quality metric.** The harness scores retrieval only; answer faithfulness relies on citation validation, and Answer-F1 would require an LLM judge.
+- **Retrieval metrics are evidence-substring based.** QASPER gold evidence is matched as normalized text (case/whitespace-insensitive) against retrieved paragraphs, not by paragraph ID; a truncated chunk must be at least 40 characters to count, so heading-only chunks are not hits. A paraphrase of the gold passage still scores as a miss.
+- **No answer-quality metric yet.** The harness scores retrieval only; answer faithfulness relies on citation validation. QASPER's official extractive-span token-F1 and yes/no accuracy are computable offline, but they are not implemented here.
+- **Uncalibrated abstention thresholds.** Only non-positive scores trigger abstention; dense cosine and reranker logits need per-mode thresholds measured on the eval set.
+- **QASPER loading executes the dataset script.** `load_qasper_subset` uses `trust_remote_code=True` with `datasets==3.2.0`; switching to the Hub's auto-converted parquet revision is planned.
 - **Single-process serving.** The FastAPI app loads the corpus and models in-process; there is no authentication, rate limiting, or index persistence, so it is a demo service rather than a production deployment.
 - **Reranker parameters are library defaults.** `bge-reranker-base` is used without warm-up or tuned batching, which contributes to the high CPU latency.
 

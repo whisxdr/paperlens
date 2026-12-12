@@ -26,8 +26,13 @@ class TestRetriever(unittest.TestCase):
     def test_bm25_retrieves_relevant_passage_first(self) -> None:
         retriever = BM25Retriever(self.passages)
         hits = retriever.search("What fusion constant k is used in Reciprocal Rank Fusion?", top_k=2)
-        self.assertEqual(len(hits), 2)
+        self.assertGreaterEqual(len(hits), 1)
         self.assertIn("k=60", hits[0].passage.text)
+        self.assertTrue(all(hit.score > 0.0 for hit in hits))
+
+    def test_bm25_returns_no_hits_when_no_term_matches(self) -> None:
+        retriever = BM25Retriever(self.passages)
+        self.assertEqual(retriever.search("quantum chromodynamics lattice", top_k=5), [])
 
     def test_reciprocal_rank_fusion_combines_scores(self) -> None:
         list_a = [

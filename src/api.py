@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Literal
 
@@ -48,7 +49,7 @@ class QueryRequest(BaseModel):
     def _require_non_blank(cls, value: str) -> str:
         cleaned = value.strip()
         if len(cleaned) < 3:
-            raise ValueError("question must contain at least 3 non-whitespace characters")
+            raise ValueError("question must be at least 3 characters after trimming whitespace")
         return cleaned
 
 
@@ -113,28 +114,44 @@ def _init_default_retriever() -> HybridRAGRetriever:
         return HybridRAGRetriever(passages, enable_dense=False, enable_reranker=False)
 
 
-_RETRIEVER = _init_default_retriever()
+_RETRIEVER: HybridRAGRetriever | None = None
+_RETRIEVER_LOCK = threading.Lock()
 _GENERATOR = GroundedGenerator()
 
 
-def _available_modes() -> list[str]:
+def _get_retriever() -> HybridRAGRetriever:
+    """Initialize the retriever on first use instead of at import time.
+
+    This keeps module import cheap (tests, ``uvicorn --reload`` workers) while
+    still building the index at most once per process.
+    """
+    global _RETRIEVER
+    if _RETRIEVER is None:
+        with _RETRIEVER_LOCK:
+            if _RETRIEVER is None:
+                _RETRIEVER = _init_default_retriever()
+    return _RETRIEVER
+
+
+def _available_modes(retriever: HybridRAGRetriever) -> list[str]:
     modes = ["bm25"]
-    if _RETRIEVER.dense is not None:
+    if retriever.dense is not None:
         modes.append("dense")
         modes.append("hybrid_rrf")
-    if _RETRIEVER.reranker is not None:
+    if retriever.reranker is not None:
         modes.append("hybrid_rerank")
     return modes
 
 
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
+    retriever = _get_retriever()
     return HealthResponse(
         status="ok",
         default_query_mode="bm25",
-        available_modes=_available_modes(),
-        dense_enabled=_RETRIEVER.dense is not None,
-        reranker_enabled=_RETRIEVER.reranker is not None,
+        available_modes=_available_modes(retriever),
+        dense_enabled=retriever.dense is not None,
+        reranker_enabled=retriever.reranker is not None,
         llm_configured=bool(_GENERATOR.base_url),
     )
 
@@ -143,7 +160,7 @@ def health() -> HealthResponse:
 def query_papers(req: QueryRequest) -> QueryResponse:
     start = time.perf_counter()
     try:
-        results = _RETRIEVER.retrieve(req.question, mode=req.mode, top_k=req.top_k)
+        results = _get_retriever().retrieve(req.question, mode=req.mode, top_k=req.top_k)
     except RuntimeError as exc:
         # e.g. a dense/rerank mode requested while that stage is disabled.
         raise HTTPException(status_code=400, detail=str(exc)) from exc

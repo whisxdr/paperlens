@@ -1,0 +1,6 @@
+# Tool configuration only: the project is not packaged yet, but this makes
+# `pytest` resolve `import src` from the repository root (bare `pytest` does
+# not add the cwd to sys.path the way `python -m pytest` does).
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -76,7 +76,11 @@ class BM25Retriever:
                 score += idf * (tf * (self.k1 + 1.0)) / denom
             scores.append(score)
 
-        ranked_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+        ranked_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+        # A zero score means the passage shares no query term with the query.
+        # Keeping that tail would make "no match" indistinguishable from a
+        # match and defeat downstream abstention.
+        ranked_indices = [i for i in ranked_indices if scores[i] > 0.0][:top_k]
         return [
             RetrievalResult(passage=self.passages[i], score=float(scores[i]), stage="bm25")
             for i in ranked_indices

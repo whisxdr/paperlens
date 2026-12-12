@@ -14,6 +14,7 @@ from src.retriever import RetrievalResult
 
 ABSTENTION_TEXT = "Insufficient evidence in retrieved passages."
 _CITATION_PATTERN = re.compile(r"\[([^\[\]]+)\]")
+LLM_MAX_TOKENS = 512
 
 GROUNDED_SYSTEM_PROMPT = (
     "You are a scientific research assistant. Answer the question using ONLY the provided passages. "
@@ -42,8 +43,8 @@ class GenerationResponse:
 
 
 def _escape_passage_text(text: str) -> str:
-    """Neutralize closing delimiter tags so passage text cannot break out."""
-    return re.sub(r"</passage", "&lt;/passage", text, flags=re.IGNORECASE)
+    """Neutralize delimiter tags so passage text cannot open or close a block."""
+    return re.sub(r"<(/?)(passage)", r"&lt;\1\2", text, flags=re.IGNORECASE)
 
 
 def build_user_prompt(question: str, results: Sequence[RetrievalResult]) -> str:
@@ -56,16 +57,25 @@ def build_user_prompt(question: str, results: Sequence[RetrievalResult]) -> str:
         for item in results
     ]
     context_str = "\n\n".join(context_blocks)
-    return f"Context Passages:\n{context_str}\n\nQuestion: {question}\nAnswer:"
+    return (
+        f"Context Passages:\n{context_str}\n\n"
+        f"<question>{question}</question>\nAnswer:"
+    )
 
 
 def _looks_like_id(token: str) -> bool:
-    """Heuristically decide whether a bracketed token is an identifier, not prose."""
-    if not token or any(ch.isspace() for ch in token):
-        return False
-    if token.isdigit():
-        return False
-    return "::" in token or "_" in token or any(ch.isdigit() for ch in token)
+    """Heuristically decide whether a bracketed token is an identifier, not prose.
+
+    Paragraph IDs always contain the ``::`` separator
+    (``paper::section::paragraph``), so common metric/table brackets such as
+    ``[F1]``, ``[Table2]`` or ``[BLEU-2]`` are not mistaken for citations.
+    """
+    return bool(token) and "::" in token and not any(ch.isspace() for ch in token)
+
+
+def _normalize_abstention(text: str) -> str:
+    """Casefold, collapse whitespace, and ignore trailing sentence punctuation."""
+    return " ".join(text.casefold().split()).rstrip(".!?")
 
 
 def validate_citations(
@@ -73,7 +83,7 @@ def validate_citations(
 ) -> CitationValidationResult:
     """Verify that every inline citation in the answer belongs to retrieved passages."""
     cleaned = answer.strip()
-    if cleaned.lower() == ABSTENTION_TEXT.lower():
+    if _normalize_abstention(cleaned) == _normalize_abstention(ABSTENTION_TEXT):
         return CitationValidationResult(
             is_valid=True, cited_ids=(), invalid_ids=(), abstained=True
         )
@@ -124,7 +134,15 @@ class GroundedGenerator:
             )
 
         if use_extractive_fallback:
-            top = results[0].passage
+            top_result = results[0]
+            if top_result.score <= 0.0:
+                # No positive relevance signal: citing the top passage anyway
+                # would present an unrelated paragraph as evidence.
+                return GenerationResponse(
+                    answer=ABSTENTION_TEXT,
+                    validation=validate_citations(ABSTENTION_TEXT, allowed_ids),
+                )
+            top = top_result.passage
             answer = f"{top.text} [{top.paragraph_id}]"
             return GenerationResponse(
                 answer=answer,
@@ -139,6 +157,7 @@ class GroundedGenerator:
         payload = {
             "model": self.model,
             "temperature": 0.0,
+            "max_tokens": LLM_MAX_TOKENS,
             "messages": [
                 {"role": "system", "content": GROUNDED_SYSTEM_PROMPT},
                 {"role": "user", "content": build_user_prompt(question, results)},
@@ -160,6 +179,13 @@ class GroundedGenerator:
             if not isinstance(content, str) or not content.strip():
                 raise KeyError("LLM returned empty or null message content")
             answer_text = content.strip()
+        except urllib.error.HTTPError as exc:
+            # HTTPError is an OSError subclass; surface the upstream body for
+            # debuggability before the generic handler swallows it.
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"LLM generation request failed: HTTP {exc.code}: {detail}"
+            ) from exc
         except (OSError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             # OSError covers URLError and socket timeouts; IndexError covers
             # an empty choices[] list; TypeError covers null/non-object JSON

@@ -37,9 +37,34 @@ class EvalMetrics:
     evidence_recall_at_k: float = 0.0
 
 
+_MIN_PARTIAL_MATCH_CHARS = 40
+
+
 def _normalized_evidence(evidences: Sequence[str]) -> list[str]:
     """Drop empty/whitespace-only gold evidence strings."""
     return [ev.strip() for ev in evidences if ev and ev.strip()]
+
+
+def _normalize_text(text: str) -> str:
+    """Casefold and collapse whitespace so matching ignores formatting noise."""
+    return " ".join(text.casefold().split())
+
+
+def _evidence_matches(chunk: str, evidence: str) -> bool:
+    """Whether a retrieved chunk matches one gold evidence string.
+
+    A gold paragraph contained in the chunk is a match. The reverse direction
+    (a truncated chunk inside the gold paragraph) only counts for chunks long
+    enough to be real content: heading-only chunks such as "Introduction" are
+    a prefix of nearly every paragraph and would otherwise score as hits.
+    """
+    chunk_n = _normalize_text(chunk)
+    ev_n = _normalize_text(evidence)
+    if not chunk_n or not ev_n:
+        return False
+    if ev_n in chunk_n:
+        return True
+    return len(chunk_n) >= _MIN_PARTIAL_MATCH_CHARS and chunk_n in ev_n
 
 
 def compute_query_metrics(
@@ -53,7 +78,7 @@ def compute_query_metrics(
     if not gold:
         return 0, 0.0
     for rank, chunk in enumerate(retrieved_texts, start=1):
-        if any(ev in chunk or chunk in ev for ev in gold):
+        if any(_evidence_matches(chunk, ev) for ev in gold):
             return 1, 1.0 / rank
     return 0, 0.0
 
@@ -65,7 +90,9 @@ def compute_evidence_recall(
     gold = _normalized_evidence(evidences)
     if not gold:
         return 0.0
-    found = sum(1 for ev in gold if any(ev in chunk or chunk in ev for chunk in retrieved_texts))
+    found = sum(
+        1 for ev in gold if any(_evidence_matches(chunk, ev) for chunk in retrieved_texts)
+    )
     return found / len(gold)
 
 
