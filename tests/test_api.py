@@ -61,6 +61,20 @@ class TestAPI(unittest.TestCase):
         resp = self.client.post("/query", json={"question": "ab"})
         self.assertEqual(resp.status_code, 422)
 
+    def test_dense_model_load_failure_degrades_to_bm25(self) -> None:
+        from src.retriever import HybridRAGRetriever
+
+        def fake_retriever(passages, **kwargs):
+            if kwargs.get("enable_dense"):
+                raise OSError("We couldn't connect to 'https://huggingface.co'")
+            return HybridRAGRetriever(passages, enable_dense=False, enable_reranker=False)
+
+        with patch.dict(os.environ, {"PAPERLENS_ENABLE_DENSE": "true"}):
+            with patch.object(self.api, "HybridRAGRetriever", new=fake_retriever):
+                retriever = self.api._init_default_retriever()
+        self.assertIsNone(retriever.dense)
+        self.assertIsNone(retriever.reranker)
+
 
 if __name__ == "__main__":
     unittest.main()

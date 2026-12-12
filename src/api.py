@@ -78,7 +78,7 @@ def _init_default_retriever() -> HybridRAGRetriever:
             enable_dense=enable_dense,
             enable_reranker=enable_reranker,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         # Missing deps or failed model download: degrade to BM25-only instead
         # of crashing the API. Dense modes then fail with a clear 400.
         logger.warning("Falling back to BM25-only retrieval: %s", exc)
