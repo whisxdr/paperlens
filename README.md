@@ -2,7 +2,7 @@
 
 **PaperLens** is an end-to-end, framework-free Retrieval-Augmented Generation (RAG) system and evaluation harness built on the [`allenai/qasper`](https://huggingface.co/datasets/allenai/qasper) scientific NLP paper dataset.
 
-Instead of wrapping black-box frameworks, PaperLens implements **paragraph-level chunking that preserves section metadata**, **BM25 sparse retrieval**, **BGE dense vector search (FAISS)**, **Reciprocal Rank Fusion (RRF)**, **Cross-Encoder reranking**, **citation-validated generation with explicit abstention**, and an **automated evaluation suite** from scratch.
+Instead of wrapping black-box frameworks, PaperLens implements **paragraph-level chunking that preserves section metadata and splits oversized paragraphs/tables by token budget**, **BM25 sparse retrieval**, **BGE dense vector search (FAISS)**, **Reciprocal Rank Fusion (RRF)**, **Cross-Encoder reranking**, **citation-validated generation with explicit abstention**, and an **automated evaluation suite** from scratch.
 
 ## Architecture
 
@@ -51,9 +51,9 @@ python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf
     --threads 4 --dump-failures failures.jsonl
 ```
 
-`--threads N` pins the torch CPU thread count (dense/rerank latency is highly sensitive to it) and `--dump-failures PATH` writes one JSON line per missed query (question, retrieved passages, gold evidence) for error analysis. `--answer-metrics` adds an answer-quality table for the first `--modes` entry: QASPER-style token F1 over free-form references, yes/no accuracy, and abstention rate, scored with the extractive generator offline (no LLM endpoint needed).
+`--threads N` pins the torch CPU thread count (dense/rerank latency is highly sensitive to it) and `--dump-failures PATH` writes one JSON line per missed query (question, retrieved passages, gold evidence) for error analysis. `--answer-metrics` adds an answer-quality table for the first `--modes` entry: QASPER-style token F1 over free-form references, yes/no accuracy, abstention rate, and answerability metrics (abstention recall on unanswerable questions, abstention rate on answerable ones, and overall answerability accuracy). `--answer-eval extractive|llm` picks the generation path (the offline extractive fallback by default; `llm` requires `LLM_BASE_URL`). `--tokenizer auto|off` controls long-paragraph chunking: `auto` uses the embedding tokenizer's token limit when it is cached locally, `off` uses the character heuristic.
 
-The harness reports **Hit@K** (stored in the `recall_at_k` field for compatibility) — the fraction of queries with at least one gold evidence paragraph in the top-K results — plus **Evidence Recall@K**, the mean fraction of a question's gold paragraphs that were retrieved, and **MRR**.
+The harness reports **Hit@K** (stored in the `recall_at_k` field for compatibility) — the fraction of queries with at least one gold evidence paragraph in the top-K results — plus **Evidence Recall@K**, the mean fraction of a question's gold paragraphs that were retrieved, and **MRR**. Matching is chunk-aware: a retrieved chunk counts when the full gold evidence is contained in it, and a partial overlap only counts when the chunk is a complete, unsplit paragraph. Chunk-level variants (`chunk_hit_at_k`, `chunk_evidence_recall_at_k`) keep the older lenient ≥40-character substring rule and are reported separately so split-chunk effects stay visible. They are an upper bound, not a replacement for the strict metrics: a chunk that covers only part of the evidence counts there, so evidence spanning adjacent chunks appears as a strict miss but a lenient partial hit. Unanswerable QASPER questions are kept for answerability scoring but skipped for retrieval metrics, since they have no gold evidence.
 
 ### 4. Launch API & Demo UI
 ```bash
@@ -101,7 +101,7 @@ Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 d
 
 `dense` beats `bm25` by +11.4 Hit@5 points and +10.2 Evidence Recall@5 points; `hybrid_rrf` lands between the two. The cross-encoder reranker does not pay for itself here (it reorders the RRF top-20 and demotes gold passages): it loses 6.1 Hit@5 points vs. `dense` while costing 11.4 s/query on CPU, impractical without a GPU. Reranking could still help precision on a harder slice or with a stronger cross-encoder, but these numbers do not support the claim.
 
-Re-run the benchmark anytime with the command above; update this table with the fresh numbers. The table predates long-paragraph splitting and the hybrid abstention guard, so its numbers should be treated as stale until re-measured.
+Re-run the benchmark anytime with the command above; update this table with the fresh numbers. The table predates long-paragraph and table-body splitting, the chunk-aware matchers, and the hybrid abstention guard, so its numbers should be treated as stale until re-measured.
 
 ## Error analysis
 
@@ -116,8 +116,8 @@ From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25
 ## Limitations
 
 - **CPU-only latencies.** Dense and especially cross-encoder reranking are slow on CPU; the API defaults to BM25 so it starts without model downloads, and the neural modes must be enabled explicitly.
-- **Retrieval metrics are evidence-substring based.** QASPER gold evidence is matched as normalized text (case/whitespace-insensitive) against retrieved paragraphs, not by paragraph ID; a truncated chunk must be at least 40 characters to count, so heading-only chunks are not hits. A paraphrase of the gold passage still scores as a miss.
-- **Answer quality is measured with the extractive generator by default.** `--answer-metrics` reports token F1, yes/no accuracy, and abstention, but without an LLM endpoint it scores the extractive fallback, so it is a lower bound rather than a measure of the LLM path. Faithfulness still relies on citation validation.
+- **Retrieval metrics are text-based, not ID-based.** QASPER gold evidence is matched as normalized text (case/whitespace-insensitive) against retrieved chunks, not by paragraph ID. The strict matcher requires the full evidence inside a chunk, or a reversed partial match only when the chunk is a complete, unsplit paragraph; the separate chunk-level metrics keep the lenient ≥40-character rule. A paraphrase of the gold passage still scores as a miss.
+- **Answer quality is measured with the extractive generator by default.** `--answer-metrics` reports token F1, yes/no accuracy, abstention and answerability, but without an LLM endpoint (`--answer-eval llm`) it scores the extractive fallback, so it is a lower bound rather than a measure of the LLM path. Faithfulness still relies on citation validation.
 - **Uncalibrated abstention thresholds.** Only non-positive scores trigger abstention; dense cosine and reranker logits need per-mode thresholds measured on the eval set.
 - **QASPER revision is not pinned by default.** Loading uses the `refs/convert/parquet` branch of the Hub repo (the dataset's remote loading script is never executed), but that branch head can move, so benchmark numbers can shift if the dataset is updated; set `PAPERLENS_QASPER_REVISION` to a commit on that branch to reproduce a run exactly. A commit on `main` cannot be used without executing the dataset script.
 - **Single-process serving.** The FastAPI app loads the corpus and models in-process; authentication is at most a single static API key (`PAPERLENS_API_KEY`, off by default) with no rate limiting, and there is no index persistence, so it is a demo service rather than a production deployment.

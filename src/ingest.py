@@ -12,12 +12,57 @@ from typing import Any
 # very long paragraph would silently lose its tail in dense/rerank stages.
 _MAX_PASSAGE_CHARS = 1800
 _PASSAGE_OVERLAP_CHARS = 200
+# Token-aware chunking leaves headroom for the two special tokens the model
+# adds and for re-tokenization differences at chunk boundaries.
+_MAX_PASSAGE_TOKENS = 500
+_PASSAGE_TOKEN_OVERLAP = 64
+
+
+def _split_text_by_tokens(
+    text: str, tokenizer: Any, max_tokens: int, token_overlap: int
+) -> list[str]:
+    """Split text at token boundaries so each chunk fits ``max_tokens``.
+
+    Uses the fast tokenizer's offset mapping, so cuts never fall inside a
+    token's characters. ``token_overlap`` tokens are repeated at the head of
+    the next chunk so evidence straddling a boundary stays retrievable.
+    """
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be a positive integer.")
+    if not text.strip():
+        return []
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    offsets = [
+        (int(start), int(end)) for start, end in encoded["offset_mapping"] if end > start
+    ]
+    if not offsets:
+        return [text]
+    if len(offsets) <= max_tokens:
+        return [text]
+
+    overlap_tokens = min(max(token_overlap, 0), max_tokens // 2)
+    chunks: list[str] = []
+    start = 0
+    total = len(offsets)
+    while start < total:
+        end = min(start + max_tokens, total)
+        chunk = text[offsets[start][0] : offsets[end - 1][1]].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= total:
+            break
+        start = max(end - overlap_tokens, start + 1)
+    return chunks
 
 
 def _split_long_text(
     text: str,
     max_chars: int = _MAX_PASSAGE_CHARS,
     overlap: int = _PASSAGE_OVERLAP_CHARS,
+    *,
+    tokenizer: Any | None = None,
+    max_tokens: int = _MAX_PASSAGE_TOKENS,
+    token_overlap: int = _PASSAGE_TOKEN_OVERLAP,
 ) -> list[str]:
     """Split text into overlapping chunks of at most ``max_chars`` characters.
 
@@ -25,7 +70,13 @@ def _split_long_text(
     and each chunk starts ``overlap`` characters before the previous cut so
     evidence straddling a boundary is still retrievable. Text already within
     the limit is returned unchanged as a single chunk.
+
+    When ``tokenizer`` is given, the token limit is enforced instead of the
+    character heuristic: the model truncates at 512 tokens, and character
+    counts cannot guarantee that (formulas and tables tokenize densely).
     """
+    if tokenizer is not None:
+        return _split_text_by_tokens(text, tokenizer, max_tokens, token_overlap)
     if len(text) <= max_chars:
         return [text]
     chunks: list[str] = []
@@ -50,13 +101,28 @@ def _split_long_text(
 
 @dataclass(frozen=True)
 class Passage:
-    """A single paragraph chunk with section and paper metadata."""
+    """A single paragraph chunk with section and paper metadata.
+
+    ``paragraph_id`` identifies the chunk (and is what citations reference);
+    ``source_paragraph_id`` identifies the original paragraph it was split
+    from. They differ only for chunks of a long paragraph, which lets
+    evaluation tell a full-paragraph retrieval from a truncated-chunk hit.
+    """
 
     paper_id: str
     paper_title: str
     section_name: str
     paragraph_id: str
     text: str
+    source_paragraph_id: str = ""
+
+    @property
+    def is_complete_paragraph(self) -> bool:
+        """Whether this chunk is its whole source paragraph (not a split part)."""
+        return (
+            not self.source_paragraph_id
+            or self.source_paragraph_id == self.paragraph_id
+        )
 
 
 @dataclass(frozen=True)
@@ -67,7 +133,9 @@ class QASample:
     ``evidence_groups`` preserves each annotation's own evidence set so
     evaluation can score the best-matching annotation instead of the union.
     ``free_form_answers`` and ``yes_no_answers`` keep the reference answers
-    for answer-quality metrics.
+    for answer-quality metrics. ``unanswerable`` marks questions that at
+    least one annotator judged unanswerable from the paper and for which no
+    annotation supplied evidence; their references are intentionally empty.
     """
 
     paper_id: str
@@ -77,6 +145,7 @@ class QASample:
     evidence_groups: tuple[tuple[str, ...], ...] = ()
     free_form_answers: tuple[str, ...] = ()
     yes_no_answers: tuple[str, ...] = ()
+    unanswerable: bool = False
 
 
 def _render_table_rows(rows: Any, column_names: Any) -> list[str]:
@@ -105,15 +174,48 @@ def _render_table_rows(rows: Any, column_names: Any) -> list[str]:
     return lines
 
 
+def _pack_lines(lines: list[str], max_chars: int = _MAX_PASSAGE_CHARS) -> list[str]:
+    """Group rendered table lines into passages of at most ``max_chars``.
+
+    Lines are kept whole where possible so a row never straddles two
+    passages; a single oversized line is split with the paragraph splitter.
+    """
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in lines:
+        pieces = (
+            _split_long_text(line, max_chars=max_chars)
+            if len(line) > max_chars
+            else [line]
+        )
+        for piece in pieces:
+            added = len(piece) + (1 if current else 0)
+            if current and current_len + added > max_chars:
+                chunks.append("\n".join(current))
+                current = []
+                current_len = 0
+                added = len(piece)
+            current.append(piece)
+            current_len += added
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
 def _extract_figures_and_tables(
-    paper: dict[str, Any], paper_id: str, paper_title: str
+    paper: dict[str, Any],
+    paper_id: str,
+    paper_title: str,
+    tokenizer: Any | None = None,
 ) -> list[Passage]:
     """Index figure/table captions (and table bodies when present) as passages.
 
     QASPER keeps figures and tables outside ``full_text.paragraphs``, and its
     gold evidence for them is the caption prefixed with ``FLOAT SELECTED: ``.
     Captions are therefore stored verbatim in their own passage so evidence
-    matching can find them; table rows become a second searchable passage.
+    matching can find them; table rows become searchable passages, split when
+    the rendered body exceeds the passage limit.
     Both the Hub's columnar ``{caption, file}`` shape and the original
     script's list-of-structs shape are supported.
     """
@@ -132,34 +234,48 @@ def _extract_figures_and_tables(
     for idx, entry in enumerate(entries):
         caption = str(entry.get("caption") or "").strip()
         if caption:
+            caption_id = f"{paper_id}::float{idx}"
             passages.append(
                 Passage(
                     paper_id=paper_id,
                     paper_title=paper_title,
                     section_name="Figure/Table",
-                    paragraph_id=f"{paper_id}::float{idx}",
+                    paragraph_id=caption_id,
                     text=caption,
+                    source_paragraph_id=caption_id,
                 )
             )
         body_lines = _render_table_rows(entry.get("rows"), entry.get("column_names"))
-        if body_lines:
+        body_id = f"{paper_id}::float{idx}::body"
+        body_chunks = _pack_lines(body_lines)
+        for part_idx, body in enumerate(body_chunks):
             passages.append(
                 Passage(
                     paper_id=paper_id,
                     paper_title=paper_title,
                     section_name="Table body",
-                    paragraph_id=f"{paper_id}::float{idx}::body",
-                    text="\n".join(body_lines),
+                    paragraph_id=(
+                        body_id
+                        if len(body_chunks) == 1
+                        else f"{body_id}::part{part_idx}"
+                    ),
+                    text=body,
+                    source_paragraph_id=body_id,
                 )
             )
     return passages
 
 
-def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
+def extract_passages_from_paper(
+    paper: dict[str, Any], tokenizer: Any | None = None
+) -> list[Passage]:
     """Extract paragraph-level passages (with section metadata) from a QASPER paper record.
 
     Args:
         paper: A dictionary matching the `allenai/qasper` schema.
+        tokenizer: Optional fast tokenizer used to enforce the model's token
+            limit when splitting long paragraphs; character heuristic when
+            omitted.
 
     Returns:
         Ordered list of non-empty Passage objects with deterministic IDs.
@@ -190,7 +306,7 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
             if not cleaned:
                 continue
             paragraph_id = f"{paper_id}::s{sec_idx}::p{p_idx}"
-            parts = _split_long_text(cleaned)
+            parts = _split_long_text(cleaned, tokenizer=tokenizer)
             for part_idx, part in enumerate(parts):
                 passages.append(
                     Passage(
@@ -203,14 +319,25 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
                             paragraph_id if len(parts) == 1 else f"{paragraph_id}::part{part_idx}"
                         ),
                         text=part,
+                        source_paragraph_id=paragraph_id,
                     )
                 )
-    passages.extend(_extract_figures_and_tables(paper, paper_id, paper_title))
+    passages.extend(
+        _extract_figures_and_tables(
+            paper, paper_id, paper_title, tokenizer=tokenizer
+        )
+    )
     return passages
 
 
 def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
-    """Extract questions that have non-empty ground-truth evidence."""
+    """Extract answerable questions with evidence and unanswerable questions.
+
+    A question is kept when at least one annotation supplies evidence, or
+    when an annotation marks it unanswerable and none supplies evidence.
+    Annotations flagged ``unanswerable`` contribute no evidence or reference
+    answers (their yes/no value would otherwise pollute answer metrics).
+    """
     paper_id = str(paper.get("id") or "unknown")
     qas = paper.get("qas")
     if not isinstance(qas, dict):
@@ -243,8 +370,12 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
         evidence_groups: list[tuple[str, ...]] = []
         free_form_answers: list[str] = []
         yes_no_answers: list[str] = []
+        has_unanswerable = False
         for ans in raw_answers:
             if not isinstance(ans, dict):
+                continue
+            if ans.get("unanswerable") is True:
+                has_unanswerable = True
                 continue
             group: list[str] = []
             for ev in ans.get("evidence") or []:
@@ -278,7 +409,7 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
             if normalized and normalized not in yes_no_answers:
                 yes_no_answers.append(normalized)
 
-        if evidence_set:
+        if evidence_set or has_unanswerable:
             samples.append(
                 QASample(
                     paper_id=paper_id,
@@ -288,6 +419,9 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
                     evidence_groups=tuple(evidence_groups),
                     free_form_answers=tuple(free_form_answers),
                     yes_no_answers=tuple(yes_no_answers),
+                    # An annotation that found evidence makes the question
+                    # answerable even if another annotator gave up.
+                    unanswerable=has_unanswerable and not evidence_set,
                 )
             )
     return samples
@@ -346,12 +480,12 @@ def _load_hf_dataset(**kwargs: Any) -> Any:
     return load_dataset("allenai/qasper", **kwargs)
 
 
-def load_qasper_subset(
+def load_qasper_papers(
     split: str = "validation",
     max_papers: int = 100,
     revision: str | None = None,
-) -> tuple[list[dict[str, Any]], list[Passage], list[QASample]]:
-    """Load a subset of `allenai/qasper` from Hugging Face Datasets.
+) -> list[dict[str, Any]]:
+    """Load up to ``max_papers`` raw `allenai/qasper` records from the Hub.
 
     The Hub's auto-converted Parquet data is used, so the dataset's remote
     loading script is never executed. ``revision`` (or the
@@ -386,15 +520,65 @@ def load_qasper_subset(
         raise RuntimeError(
             f"Failed to load 'allenai/qasper' split '{split}': {exc}{hint}"
         ) from exc
-    papers = [dict(row) for row in dataset]
+    return [dict(row) for row in dataset]
 
-    all_passages: list[Passage] = []
-    all_samples: list[QASample] = []
-    for paper in papers:
-        all_passages.extend(extract_passages_from_paper(paper))
-        all_samples.extend(extract_qa_samples_from_paper(paper))
 
-    return papers, all_passages, all_samples
+def build_papers_data(
+    papers: list[dict[str, Any]], tokenizer: Any | None = None
+) -> list[tuple[list[Passage], list[QASample]]]:
+    """Extract passages and QA samples per paper, preserving paper grouping.
+
+    Evaluation needs the per-paper pairs (one index per paper), so callers
+    that already hold raw records can avoid extracting the corpus twice.
+    """
+    return [
+        (
+            extract_passages_from_paper(paper, tokenizer=tokenizer),
+            extract_qa_samples_from_paper(paper),
+        )
+        for paper in papers
+    ]
+
+
+def load_chunking_tokenizer(
+    model_name: str = "BAAI/bge-small-en-v1.5",
+) -> Any | None:
+    """Best-effort local tokenizer for token-aware chunking.
+
+    Returns ``None`` when ``transformers`` is not installed or the tokenizer
+    is not cached locally; callers then fall back to the character heuristic.
+    Nothing is ever downloaded (``local_files_only``).
+    """
+    try:
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(model_name, local_files_only=True)
+    except Exception:
+        # ImportError (no transformers), OSError (no local files) and
+        # tokenizer config errors are all "unavailable" for chunking purposes.
+        return None
+
+
+def load_qasper_subset(
+    split: str = "validation",
+    max_papers: int = 100,
+    revision: str | None = None,
+    tokenizer: Any | None = None,
+) -> tuple[list[dict[str, Any]], list[Passage], list[QASample]]:
+    """Load a subset of `allenai/qasper` and flatten its extracted data.
+
+    Kept for API compatibility; see :func:`load_qasper_papers` and
+    :func:`build_papers_data` for the grouped form used by evaluation.
+    """
+    papers = load_qasper_papers(
+        split=split, max_papers=max_papers, revision=revision
+    )
+    pairs = build_papers_data(papers, tokenizer=tokenizer)
+    return (
+        papers,
+        [passage for passages, _ in pairs for passage in passages],
+        [sample for _, samples in pairs for sample in samples],
+    )
 
 
 def build_demo_papers() -> list[dict[str, Any]]:

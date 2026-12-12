@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,11 +10,23 @@ from src.ingest import (
     _PASSAGE_OVERLAP_CHARS,
     _split_long_text,
     build_demo_papers,
+    build_papers_data,
     extract_passages_from_paper,
     extract_qa_samples_from_paper,
     load_papers_jsonl,
     load_qasper_subset,
 )
+
+
+class _WhitespaceTokenizer:
+    """Minimal offset tokenizer: every whitespace-delimited word is one token."""
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        return {
+            "offset_mapping": [
+                (match.start(), match.end()) for match in re.finditer(r"\S+", text)
+            ]
+        }
 
 
 class TestIngest(unittest.TestCase):
@@ -232,6 +245,109 @@ class TestIngest(unittest.TestCase):
         (sample,) = extract_qa_samples_from_paper(paper)
         self.assertEqual(sample.free_form_answers, ("Sixty.", "about sixty"))
         self.assertEqual(sample.yes_no_answers, ("yes", "no"))
+
+    def test_extract_qa_keeps_unanswerable_sample(self) -> None:
+        paper = {
+            "id": "p1",
+            "qas": {
+                "question_id": ["q1"],
+                "question": ["Is the moon made of cheese?"],
+                "answers": [
+                    {
+                        "answer": [
+                            {
+                                "unanswerable": True,
+                                "evidence": [],
+                                "yes_no": True,
+                                "free_form_answer": "Yes.",
+                            }
+                        ]
+                    }
+                ],
+            },
+        }
+        (sample,) = extract_qa_samples_from_paper(paper)
+        self.assertTrue(sample.unanswerable)
+        self.assertEqual(sample.evidences, ())
+        # References from unanswerable annotations must not leak into scoring.
+        self.assertEqual(sample.yes_no_answers, ())
+        self.assertEqual(sample.free_form_answers, ())
+
+    def test_extract_qa_mixed_annotations_is_answerable(self) -> None:
+        paper = {
+            "id": "p1",
+            "qas": {
+                "question_id": ["q1"],
+                "question": ["Q?"],
+                "answers": [
+                    {
+                        "answer": [
+                            {"unanswerable": True, "evidence": [], "yes_no": True},
+                            {"unanswerable": False, "evidence": ["Gold."], "yes_no": False},
+                        ]
+                    }
+                ],
+            },
+        }
+        (sample,) = extract_qa_samples_from_paper(paper)
+        self.assertFalse(sample.unanswerable)
+        self.assertEqual(sample.evidences, ("Gold.",))
+        self.assertEqual(sample.yes_no_answers, ("no",))
+
+    def test_extract_table_body_is_split_when_oversized(self) -> None:
+        rows = [[f"row{i}", "x" * 100] for i in range(100)]
+        paper = {
+            "id": "p2",
+            "figures_and_tables": [
+                {
+                    "caption": "Table 4: Big.",
+                    "column_names": ["A", "B"],
+                    "rows": rows,
+                }
+            ],
+        }
+        passages = extract_passages_from_paper(paper)
+        bodies = [p for p in passages if "::body" in p.paragraph_id]
+        self.assertGreater(len(bodies), 1)
+        self.assertEqual(bodies[0].paragraph_id, "p2::float0::body::part0")
+        for body in bodies:
+            self.assertLessEqual(len(body.text), _MAX_PASSAGE_CHARS)
+            self.assertEqual(body.section_name, "Table body")
+
+    def test_split_long_text_respects_token_limit(self) -> None:
+        text = " ".join(f"w{i}" for i in range(200))
+        parts = _split_long_text(
+            text, tokenizer=_WhitespaceTokenizer(), max_tokens=50, token_overlap=10
+        )
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertLessEqual(len(part.split()), 50)
+        # Consecutive parts overlap by roughly token_overlap tokens.
+        self.assertIn(parts[1].split()[0], parts[0].split())
+
+    def test_extract_passages_uses_tokenizer(self) -> None:
+        words = " ".join(f"word{i}" for i in range(800))
+        paper = {
+            "id": "p1",
+            "title": "T",
+            "full_text": {"section_name": ["Intro"], "paragraphs": [[words]]},
+        }
+        passages = extract_passages_from_paper(
+            paper, tokenizer=_WhitespaceTokenizer()
+        )
+        self.assertGreater(len(passages), 1)
+        for idx, passage in enumerate(passages):
+            self.assertLessEqual(len(passage.text.split()), 500)
+            self.assertTrue(passage.paragraph_id.endswith(f"::part{idx}"))
+            self.assertEqual(passage.source_paragraph_id, "p1::s0::p0")
+
+    def test_build_papers_data_groups_per_paper(self) -> None:
+        papers = build_demo_papers() + [{**build_demo_papers()[0], "id": "demo-002"}]
+        data = build_papers_data(papers)
+        self.assertEqual(len(data), 2)
+        self.assertEqual(len(data[0][0]), 4)
+        self.assertEqual(len(data[0][1]), 2)
+        self.assertTrue(all(p.paper_id == "demo-001" for p in data[0][0]))
 
     def test_load_papers_jsonl_skips_blank_lines(self) -> None:
         paper = build_demo_papers()[0]
