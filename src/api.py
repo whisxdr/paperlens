@@ -90,6 +90,10 @@ def _init_default_retriever() -> HybridRAGRetriever:
     passages: list[Passage] = []
     for paper in raw_papers:
         passages.extend(extract_passages_from_paper(paper))
+    if not passages:
+        raise RuntimeError(
+            "No passages found in the corpus; check PAPERLENS_PAPERS_PATH."
+        )
 
     enable_dense = _env_flag("PAPERLENS_ENABLE_DENSE")
     # The reranker only makes sense on top of dense+hybrid retrieval.

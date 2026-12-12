@@ -119,6 +119,20 @@ class TestAPI(unittest.TestCase):
         self.assertIsNone(retriever.dense)
         self.assertIsNone(retriever.reranker)
 
+    def test_empty_corpus_fails_with_clear_error(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "empty.jsonl"
+            path.write_text("", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"PAPERLENS_PAPERS_PATH": str(path), "PAPERLENS_ENABLE_DENSE": ""},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "No passages"):
+                    self.api._init_default_retriever()
+
 
 if __name__ == "__main__":
     unittest.main()

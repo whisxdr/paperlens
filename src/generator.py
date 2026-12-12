@@ -41,11 +41,17 @@ class GenerationResponse:
     validation: CitationValidationResult
 
 
+def _escape_passage_text(text: str) -> str:
+    """Neutralize closing delimiter tags so passage text cannot break out."""
+    return re.sub(r"</passage", "&lt;/passage", text, flags=re.IGNORECASE)
+
+
 def build_user_prompt(question: str, results: Sequence[RetrievalResult]) -> str:
     """Format retrieved passages as delimited, untrusted context blocks."""
     context_blocks = [
         f'<passage id="{item.passage.paragraph_id}">\n'
-        f"({item.passage.section_name}): {item.passage.text}\n"
+        f"({_escape_passage_text(item.passage.section_name)}): "
+        f"{_escape_passage_text(item.passage.text)}\n"
         f"</passage>"
         for item in results
     ]
@@ -117,12 +123,17 @@ class GroundedGenerator:
                 validation=validate_citations(ABSTENTION_TEXT, allowed_ids),
             )
 
-        if use_extractive_fallback or not self.base_url:
+        if use_extractive_fallback:
             top = results[0].passage
             answer = f"{top.text} [{top.paragraph_id}]"
             return GenerationResponse(
                 answer=answer,
                 validation=validate_citations(answer, allowed_ids),
+            )
+
+        if not self.base_url:
+            raise RuntimeError(
+                "LLM generation requested but LLM_BASE_URL is not configured."
             )
 
         payload = {
@@ -149,9 +160,10 @@ class GroundedGenerator:
             if not isinstance(content, str) or not content.strip():
                 raise KeyError("LLM returned empty or null message content")
             answer_text = content.strip()
-        except (OSError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        except (OSError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             # OSError covers URLError and socket timeouts; IndexError covers
-            # an empty choices[] list from the endpoint.
+            # an empty choices[] list; TypeError covers null/non-object JSON
+            # shapes from the endpoint.
             raise RuntimeError(f"LLM generation request failed: {exc}") from exc
 
         validation = validate_citations(answer_text, allowed_ids)

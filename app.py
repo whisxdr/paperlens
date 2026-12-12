@@ -14,18 +14,65 @@ API_URL = os.getenv("PAPERLENS_API_URL", "http://127.0.0.1:8000")
 st.set_page_config(page_title="PaperLens — Hybrid RAG", layout="wide")
 st.title("PaperLens: Scientific Paper Hybrid RAG")
 
-mode = st.selectbox("Retrieval Mode", ["bm25", "dense", "hybrid_rrf", "hybrid_rerank"])
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _api_health() -> dict | None:
+    """Fetch the API health document; None when the API is unreachable."""
+    try:
+        with urllib.request.urlopen(f"{API_URL}/health", timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _api_timeout(mode: str) -> int:
+    """Per-request timeout; reranking on CPU needs a much longer budget."""
+    default = "120" if mode == "hybrid_rerank" else "30"
+    raw = os.getenv("PAPERLENS_API_TIMEOUT", default)
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return int(default)
+
+
+health = _api_health()
+available_modes = health.get("available_modes") if health else None
+if not isinstance(available_modes, list) or not available_modes:
+    available_modes = ["bm25", "dense", "hybrid_rrf", "hybrid_rerank"]
+default_mode = str(health.get("default_query_mode", "bm25")) if health else "bm25"
+if default_mode not in available_modes:
+    default_mode = available_modes[0]
+mode = st.selectbox(
+    "Retrieval Mode", available_modes, index=available_modes.index(default_mode)
+)
 top_k = st.slider("Top-K Passages", min_value=1, max_value=10, value=5)
+
+llm_configured = health.get("llm_configured") if health else None
 extractive_only = st.checkbox(
     "Extractive only (cite the top passage, no LLM)",
     value=True,
-    help="Uncheck to send the passages to the configured LLM endpoint.",
+    disabled=llm_configured is False,
+    help=(
+        "No LLM endpoint is configured, so answers are extractive."
+        if llm_configured is False
+        else "Uncheck to send the passages to the configured LLM endpoint."
+    ),
 )
 question = st.text_input("Ask a question about the indexed papers:")
 
 if st.button("Search & Answer") and question.strip():
+    cleaned = question.strip()
+    if not 3 <= len(cleaned) <= 1000:
+        st.warning("Question must be between 3 and 1000 characters.")
+        st.stop()
     payload = json.dumps(
-        {"question": question, "mode": mode, "top_k": top_k, "extractive_only": extractive_only}
+        {
+            "question": cleaned,
+            "mode": mode,
+            "top_k": top_k,
+            "extractive_only": extractive_only,
+        }
     ).encode("utf-8")
     req = urllib.request.Request(
         url=f"{API_URL}/query",
@@ -34,7 +81,7 @@ if st.button("Search & Answer") and question.strip():
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=_api_timeout(mode)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except json.JSONDecodeError as exc:
         st.error(f"The PaperLens API returned invalid JSON: {exc}")

@@ -216,6 +216,8 @@ class HybridRAGRetriever:
         enable_dense: bool = True,
         enable_reranker: bool = True,
     ) -> None:
+        if enable_reranker and not enable_dense:
+            raise ValueError("enable_reranker requires enable_dense: hybrid_rerank needs dense retrieval.")
         self.bm25 = BM25Retriever(passages)
         self.dense = DenseRetriever(passages, model_name=embedding_model) if enable_dense else None
         self.reranker = CrossEncoderReranker(model_name=reranker_model) if enable_reranker else None
@@ -237,6 +239,9 @@ class HybridRAGRetriever:
         if mode == "dense":
             return self.dense.search(query, top_k=top_k)
 
+        # A caller asking for more final results than fused candidates would
+        # otherwise get silently truncated to candidate_k.
+        candidate_k = max(candidate_k, top_k)
         bm25_hits = self.bm25.search(query, top_k=candidate_k)
         dense_hits = self.dense.search(query, top_k=candidate_k)
         fused = reciprocal_rank_fusion([bm25_hits, dense_hits], k=60, top_k=candidate_k)
