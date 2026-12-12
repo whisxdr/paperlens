@@ -46,9 +46,12 @@ pytest -v
 # Offline smoke test with built-in fixture:
 python -m eval.run_eval --demo-local
 
-# Full benchmark on 100 QASPER validation papers:
-python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank
+# Full benchmark on 100 QASPER validation papers (one shared index per paper):
+python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank \
+    --threads 4 --dump-failures failures.jsonl
 ```
+
+`--threads N` pins the torch CPU thread count (dense/rerank latency is highly sensitive to it) and `--dump-failures PATH` writes one JSON line per missed query (question, retrieved passages, gold evidence) for error analysis.
 
 ### 4. Launch API & Demo UI
 ```bash
@@ -64,18 +67,39 @@ Or run both via Docker Compose:
 docker compose up --build
 ```
 
-## Benchmark Template (Fill After Running `eval/run_eval.py`)
+### API retrieval backend
 
-| Retrieval Mode | Recall@5 | MRR | Mean Latency (ms) | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| `bm25` (Baseline) | _TBD_ | _TBD_ | _TBD_ | Strong on exact model/metric names |
-| `dense` (`bge-small-en-v1.5`) | _TBD_ | _TBD_ | _TBD_ | Captures paraphrased queries |
-| `hybrid_rrf` (BM25 + Dense) | _TBD_ | _TBD_ | _TBD_ | Combines lexical + semantic signals |
-| `hybrid_rerank` (+ `bge-reranker-base`) | _TBD_ | _TBD_ | _TBD_ | Highest precision at Top-5 |
+The FastAPI service (`src/api.py`) starts **BM25-only by default** so it boots instantly without model downloads — `dense`, `hybrid_rrf`, and `hybrid_rerank` requests then return HTTP 400 with a clear message. To enable the neural stages locally:
 
-## Error Analysis Checklist
+```bash
+# .env
+PAPERLENS_ENABLE_DENSE=true
+PAPERLENS_ENABLE_RERANKER=true   # optional, on top of dense
+```
 
-Document 3–5 failure cases observed during evaluation in your final portfolio submission:
-1. **Tables & Figures**: QASPER questions referencing numeric tables where text extraction lacks column headers.
-2. **Multi-hop Evidence**: Questions requiring synthesis across *Method* and *Experiments* sections beyond Top-5.
-3. **Abstention Calibration**: Cases where the generator abstains too conservatively or cites tangentially related passages.
+`GET /health` reports the active backend (`retrieval_mode`, `dense_enabled`, `reranker_enabled`). The Streamlit UI surfaces API errors instead of crashing.
+
+## Benchmark results
+
+Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank --threads 4` on the first 100 `validation` papers of `allenai/qasper` (264 questions with ground-truth evidence). Latency is query-only (index build excluded), CPU-only with 4 torch threads; dense/rerank latencies are machine-dependent and the cross-encoder dominates.
+
+| Retrieval Mode | Queries | Recall@5 | MRR | Mean Latency (ms) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `bm25` (Baseline) | 264 | 0.5644 | 0.3355 | 0.24 | Strong on exact model/metric names; cheapest by far |
+| `dense` (`bge-small-en-v1.5`) | 264 | **0.6818** | **0.4319** | 23.80 | Best Recall@5 and MRR; wins the paraphrase-heavy questions BM25 misses |
+| `hybrid_rrf` (BM25 + Dense) | 264 | 0.6477 | 0.4228 | 21.80 | Between the two: recovers some BM25-only hits but dilutes dense's edge |
+| `hybrid_rerank` (+ `bge-reranker-base`) | 264 | 0.6136 | 0.3764 | 166008.89 | Cross-encoder *lowers* Recall@5 vs. dense on this slice and costs ~166 s/query on CPU |
+
+`dense` beats `bm25` by +11.7 Recall@5 points; the cross-encoder reranker does not pay for itself here (it reorders the RRF top-20 and demotes gold passages), and its CPU cost makes it impractical without a GPU. Reranking could still help precision on a harder slice, but these numbers do not support the claim.
+
+Re-run the benchmark anytime with the command above; update this table with the fresh numbers.
+
+## Error analysis
+
+From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25, 84 dense, 93 hybrid_rrf, 102 hybrid_rerank; 39 questions missed by every mode):
+
+1. **Tables & figures (46 unique questions).** Gold evidence is often table content that text extraction flattens, e.g. *"What accuracy does the proposed system achieve?"* whose gold is `FLOAT SELECTED: Table 2: Main results on the DL-PS data.` The retrieved top-1 is a related method paragraph, never the table. Chunking cannot fix this without structured table extraction.
+2. **Multi-hop evidence (60 unique questions).** Questions like *"did they use a crowdsourcing platform for manual annotations?"* carry 3 gold paragraphs spread across sections; Top-5 retrieval rarely returns all of them, and Recall@5 counts a query as a hit only if one evidence paragraph appears.
+3. **Lexical vs. semantic mismatch.** *"What predictive model do they build?"* is missed by all modes: BM25 matches the paper's topic words while the gold paragraph (`logistic regression ... bag-of-words`) uses different vocabulary. Conversely, 15 questions are BM25-only misses that dense hits (e.g. *"What does KBQA abbreviate for"*), which is where dense's +11.7 Recall@5 points come from.
+4. **Reranker demotion.** `hybrid_rerank` loses 6.8 Recall@5 points vs. `dense`: the cross-encoder sometimes pushes a gold passage out of the top-5 that RRF had ranked inside it. The rerank gain would need a harder slice (where fused candidates are noisy) or a stronger cross-encoder to show.
+5. **Abstention calibration (generation, not retrieval).** The extractive fallback always cites the top-1 passage, so it never abstains; with the LLM path, `validate_citations` flags unsupported `[paragraph_id]` citations. A question whose evidence was never retrieved is exactly the case where the generator must abstain rather than cite a tangential passage.
