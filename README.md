@@ -116,3 +116,7 @@ From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25
 - **No answer-quality metric.** The harness scores retrieval only; answer faithfulness relies on citation validation, and Answer-F1 would require an LLM judge.
 - **Single-process serving.** The FastAPI app loads the corpus and models in-process; there is no authentication, rate limiting, or index persistence, so it is a demo service rather than a production deployment.
 - **Reranker parameters are library defaults.** `bge-reranker-base` is used without warm-up or tuned batching, which contributes to the high CPU latency.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
