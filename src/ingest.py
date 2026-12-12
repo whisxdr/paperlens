@@ -1,4 +1,4 @@
-"""Section-aware ingestion and parsing for the allenai/qasper dataset."""
+"""Paragraph-level ingestion with section metadata for the allenai/qasper dataset."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class QASample:
 
 
 def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
-    """Extract section-aware passages from a single QASPER paper record.
+    """Extract paragraph-level passages (with section metadata) from a QASPER paper record.
 
     Args:
         paper: A dictionary matching the `allenai/qasper` schema.
@@ -52,6 +52,8 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
             else f"Section {sec_idx + 1}"
         )
         for p_idx, raw_text in enumerate(para_list):
+            if raw_text is None:
+                continue
             cleaned = str(raw_text).strip()
             if not cleaned:
                 continue

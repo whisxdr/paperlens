@@ -23,6 +23,19 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(len(samples), 2)
         self.assertIn("k=60", samples[0].evidences[0])
 
+    def test_extract_passages_skips_none_paragraphs(self) -> None:
+        paper = {
+            "id": "p1",
+            "title": "T",
+            "full_text": {
+                "section_name": ["Intro"],
+                "paragraphs": [[None, "Real text."]],
+            },
+        }
+        passages = extract_passages_from_paper(paper)
+        self.assertEqual(len(passages), 1)
+        self.assertEqual(passages[0].text, "Real text.")
+
     def test_load_papers_jsonl_skips_blank_lines(self) -> None:
         paper = build_demo_papers()[0]
         with tempfile.TemporaryDirectory() as tmp:

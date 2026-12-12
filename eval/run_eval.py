@@ -22,21 +22,51 @@ from src.retriever import HybridRAGRetriever, RetrievalMode
 
 @dataclass(frozen=True)
 class EvalMetrics:
+    """Aggregate retrieval metrics for one mode.
+
+    ``recall_at_k`` is kept for compatibility but is Hit@k: the fraction of
+    queries with at least one gold evidence paragraph in the top-k results.
+    ``evidence_recall_at_k`` is the mean fraction of gold paragraphs retrieved.
+    """
+
     mode: str
     num_queries: int
     recall_at_k: float
     mrr: float
     mean_latency_ms: float
+    evidence_recall_at_k: float = 0.0
+
+
+def _normalized_evidence(evidences: Sequence[str]) -> list[str]:
+    """Drop empty/whitespace-only gold evidence strings."""
+    return [ev.strip() for ev in evidences if ev and ev.strip()]
 
 
 def compute_query_metrics(
     retrieved_texts: Sequence[str], evidences: Sequence[str]
 ) -> tuple[int, float]:
-    """Return (hit_at_k, reciprocal_rank) for a single query."""
+    """Return (hit_at_k, reciprocal_rank) for a single query.
+
+    Empty or whitespace-only evidence never matches.
+    """
+    gold = _normalized_evidence(evidences)
+    if not gold:
+        return 0, 0.0
     for rank, chunk in enumerate(retrieved_texts, start=1):
-        if any(ev in chunk or chunk in ev for ev in evidences):
+        if any(ev in chunk or chunk in ev for ev in gold):
             return 1, 1.0 / rank
     return 0, 0.0
+
+
+def compute_evidence_recall(
+    retrieved_texts: Sequence[str], evidences: Sequence[str]
+) -> float:
+    """Return the fraction of gold evidence strings found in the retrieved texts."""
+    gold = _normalized_evidence(evidences)
+    if not gold:
+        return 0.0
+    found = sum(1 for ev in gold if any(ev in chunk or chunk in ev for chunk in retrieved_texts))
+    return found / len(gold)
 
 
 def evaluate_modes(
@@ -61,7 +91,8 @@ def evaluate_modes(
     needs_rerank = "hybrid_rerank" in modes
 
     totals: dict[str, dict[str, float]] = {
-        mode: {"queries": 0.0, "hits": 0.0, "rr": 0.0, "ms": 0.0} for mode in modes
+        mode: {"queries": 0.0, "hits": 0.0, "rr": 0.0, "ms": 0.0, "ev_recall": 0.0}
+        for mode in modes
     }
 
     for passages, samples in papers_data:
@@ -81,6 +112,9 @@ def evaluate_modes(
                 hit, rr = compute_query_metrics(
                     [r.passage.text for r in results], sample.evidences
                 )
+                ev_recall = compute_evidence_recall(
+                    [r.passage.text for r in results], sample.evidences
+                )
                 if hit == 0 and failure_sink is not None:
                     failure_sink(
                         {
@@ -98,6 +132,7 @@ def evaluate_modes(
                 bucket["hits"] += hit
                 bucket["rr"] += rr
                 bucket["ms"] += total_ms
+                bucket["ev_recall"] += ev_recall
                 bucket["queries"] += 1
 
     metrics: list[EvalMetrics] = []
@@ -111,6 +146,7 @@ def evaluate_modes(
                 recall_at_k=(bucket["hits"] / n_queries) if n_queries else 0.0,
                 mrr=(bucket["rr"] / n_queries) if n_queries else 0.0,
                 mean_latency_ms=(bucket["ms"] / n_queries) if n_queries else 0.0,
+                evidence_recall_at_k=(bucket["ev_recall"] / n_queries) if n_queries else 0.0,
             )
         )
     return metrics
@@ -170,15 +206,6 @@ def main() -> None:
 
     failure_sink: Callable[[dict[str, Any]], None] | None = None
     failures_fh = None
-    if args.dump_failures is not None:
-        # Create/truncate eagerly so the path exists even with zero misses.
-        failures_fh = open(args.dump_failures, "w", encoding="utf-8")
-        fh = failures_fh
-
-        def _sink(record: dict[str, Any]) -> None:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-        failure_sink = _sink
 
     if args.demo_local:
         raw_papers = build_demo_papers()
@@ -189,6 +216,16 @@ def main() -> None:
         (extract_passages_from_paper(p), extract_qa_samples_from_paper(p)) for p in raw_papers
     ]
 
+    if args.dump_failures is not None:
+        # Create/truncate eagerly so the path exists even with zero misses.
+        failures_fh = open(args.dump_failures, "w", encoding="utf-8")
+        fh = failures_fh
+
+        def _sink(record: dict[str, Any]) -> None:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        failure_sink = _sink
+
     try:
         metrics = evaluate_modes(
             papers_data, args.modes, top_k=args.top_k, failure_sink=failure_sink
@@ -197,11 +234,16 @@ def main() -> None:
         if failures_fh is not None:
             failures_fh.close()
 
-    print("| Mode | Queries | Recall@{} | MRR | Mean Latency (ms) |".format(args.top_k))
-    print("| :--- | :---: | :---: | :---: | :---: |")
+    print(
+        "| Mode | Queries | Hit@{} | Evidence Recall@{} | MRR | Mean Latency (ms) |".format(
+            args.top_k, args.top_k
+        )
+    )
+    print("| :--- | :---: | :---: | :---: | :---: | :---: |")
     for m in metrics:
         print(
-            f"| `{m.mode}` | {m.num_queries} | {m.recall_at_k:.4f} | {m.mrr:.4f} | {m.mean_latency_ms:.2f} |"
+            f"| `{m.mode}` | {m.num_queries} | {m.recall_at_k:.4f} "
+            f"| {m.evidence_recall_at_k:.4f} | {m.mrr:.4f} | {m.mean_latency_ms:.2f} |"
         )
 
 

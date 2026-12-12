@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
@@ -88,6 +89,7 @@ class DenseRetriever:
     # Shared across instances so eval loops over many papers (and API restarts)
     # don't reload the same weights from disk every time.
     _model_cache: dict[str, Any] = {}
+    _model_cache_lock = threading.Lock()
 
     def __init__(
         self,
@@ -107,8 +109,11 @@ class DenseRetriever:
         self.passages = list(passages)
         cached = DenseRetriever._model_cache.get(model_name)
         if cached is None:
-            cached = SentenceTransformer(model_name)
-            DenseRetriever._model_cache[model_name] = cached
+            with DenseRetriever._model_cache_lock:
+                cached = DenseRetriever._model_cache.get(model_name)
+                if cached is None:
+                    cached = SentenceTransformer(model_name)
+                    DenseRetriever._model_cache[model_name] = cached
         self._model = cached
         embeddings = self._model.encode(
             [p.text for p in self.passages],
@@ -168,6 +173,7 @@ class CrossEncoderReranker:
 
     # See DenseRetriever: shared weights avoid repeated disk loads.
     _model_cache: dict[str, Any] = {}
+    _model_cache_lock = threading.Lock()
 
     def __init__(self, model_name: str = "BAAI/bge-reranker-base") -> None:
         try:
@@ -176,8 +182,11 @@ class CrossEncoderReranker:
             raise RuntimeError("CrossEncoderReranker requires 'sentence-transformers'.") from exc
         cached = CrossEncoderReranker._model_cache.get(model_name)
         if cached is None:
-            cached = CrossEncoder(model_name)
-            CrossEncoderReranker._model_cache[model_name] = cached
+            with CrossEncoderReranker._model_cache_lock:
+                cached = CrossEncoderReranker._model_cache.get(model_name)
+                if cached is None:
+                    cached = CrossEncoder(model_name)
+                    CrossEncoderReranker._model_cache[model_name] = cached
         self._model = cached
 
     def rerank(

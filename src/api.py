@@ -38,7 +38,7 @@ app = FastAPI(title="PaperLens Hybrid RAG API", version="1.0.0")
 
 
 class QueryRequest(BaseModel):
-    question: str = Field(..., min_length=3)
+    question: str = Field(..., min_length=3, max_length=1000)
     mode: RetrievalMode = "bm25"
     top_k: int = Field(default=5, ge=1, le=20)
     extractive_only: bool = True
@@ -70,9 +70,11 @@ class QueryResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok"]
-    retrieval_mode: str
+    default_query_mode: str
+    available_modes: list[str]
     dense_enabled: bool
     reranker_enabled: bool
+    llm_configured: bool
 
 
 def _env_flag(name: str) -> bool:
@@ -111,21 +113,25 @@ _RETRIEVER = _init_default_retriever()
 _GENERATOR = GroundedGenerator()
 
 
-def _default_retrieval_mode() -> str:
-    if _RETRIEVER.reranker is not None:
-        return "hybrid_rerank"
+def _available_modes() -> list[str]:
+    modes = ["bm25"]
     if _RETRIEVER.dense is not None:
-        return "hybrid_rrf"
-    return "bm25"
+        modes.append("dense")
+        modes.append("hybrid_rrf")
+    if _RETRIEVER.reranker is not None:
+        modes.append("hybrid_rerank")
+    return modes
 
 
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
-        retrieval_mode=_default_retrieval_mode(),
+        default_query_mode="bm25",
+        available_modes=_available_modes(),
         dense_enabled=_RETRIEVER.dense is not None,
         reranker_enabled=_RETRIEVER.reranker is not None,
+        llm_configured=bool(_GENERATOR.base_url),
     )
 
 

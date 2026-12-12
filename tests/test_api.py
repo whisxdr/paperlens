@@ -9,7 +9,12 @@ from unittest.mock import patch
 def _load_api_module():
     """Reload src.api with dense/reranker explicitly disabled for determinism."""
     with patch.dict(
-        os.environ, {"PAPERLENS_ENABLE_DENSE": "", "PAPERLENS_ENABLE_RERANKER": ""}
+        os.environ,
+        {
+            "PAPERLENS_ENABLE_DENSE": "",
+            "PAPERLENS_ENABLE_RERANKER": "",
+            "LLM_BASE_URL": "",
+        },
     ):
         import src.api as api_module
 
@@ -31,7 +36,9 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertFalse(body["dense_enabled"])
         self.assertFalse(body["reranker_enabled"])
-        self.assertEqual(body["retrieval_mode"], "bm25")
+        self.assertFalse(body["llm_configured"])
+        self.assertEqual(body["default_query_mode"], "bm25")
+        self.assertEqual(body["available_modes"], ["bm25"])
 
     def test_bm25_query_returns_valid_citation(self) -> None:
         resp = self.client.post(
@@ -59,6 +66,10 @@ class TestAPI(unittest.TestCase):
 
     def test_short_question_rejected(self) -> None:
         resp = self.client.post("/query", json={"question": "ab"})
+        self.assertEqual(resp.status_code, 422)
+
+    def test_overlong_question_rejected(self) -> None:
+        resp = self.client.post("/query", json={"question": "a " * 600})
         self.assertEqual(resp.status_code, 422)
 
     def test_blank_question_rejected(self) -> None:

@@ -16,11 +16,16 @@ st.title("PaperLens: Scientific Paper Hybrid RAG")
 
 mode = st.selectbox("Retrieval Mode", ["bm25", "dense", "hybrid_rrf", "hybrid_rerank"])
 top_k = st.slider("Top-K Passages", min_value=1, max_value=10, value=5)
+extractive_only = st.checkbox(
+    "Extractive only (cite the top passage, no LLM)",
+    value=True,
+    help="Uncheck to send the passages to the configured LLM endpoint.",
+)
 question = st.text_input("Ask a question about the indexed papers:")
 
 if st.button("Search & Answer") and question.strip():
     payload = json.dumps(
-        {"question": question, "mode": mode, "top_k": top_k, "extractive_only": True}
+        {"question": question, "mode": mode, "top_k": top_k, "extractive_only": extractive_only}
     ).encode("utf-8")
     req = urllib.request.Request(
         url=f"{API_URL}/query",
