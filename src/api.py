@@ -12,6 +12,7 @@ models; EMBEDDING_MODEL and RERANKER_MODEL override the model names.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import threading
@@ -95,8 +96,12 @@ def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     /health remains public so health checks and the UI can discover modes.
     """
     expected = os.getenv("PAPERLENS_API_KEY", "").strip()
-    if expected and x_api_key != expected:
-        raise HTTPException(status_code=401, detail="Missing or invalid API key.")
+    if expected and not hmac.compare_digest(x_api_key or "", expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid API key.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
 
 
 def _init_default_retriever() -> HybridRAGRetriever:

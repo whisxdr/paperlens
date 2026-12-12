@@ -37,24 +37,27 @@ class QASample:
 
 
 def _render_table_rows(rows: Any, column_names: Any) -> list[str]:
-    """Render table rows as plain lines, tolerating nulls and ragged shapes."""
+    """Render table rows as plain lines, preserving column positions.
+
+    Empty cells stay as empty fields so a value remains aligned with its
+    column instead of shifting left. Rows shaped as
+    ``{"row": [...], "header": [...]}`` (the raw QASPER JSON style) are
+    unwrapped, and non-sequence entries are skipped.
+    """
     lines: list[str] = []
-    header = [
-        str(name).strip()
-        for name in (column_names or [])
-        if name is not None and str(name).strip()
-    ]
-    if header:
-        lines.append(" | ".join(header))
+    if column_names:
+        header = ["" if name is None else str(name).strip() for name in column_names]
+        if any(header):
+            lines.append(" | ".join(header))
     for row in rows or []:
+        if isinstance(row, dict):
+            row = row.get("row")
         if not isinstance(row, (list, tuple)):
             continue
-        cells = [
-            str(cell).strip()
-            for cell in row
-            if cell is not None and str(cell).strip()
-        ]
-        if cells:
+        cells = ["" if cell is None else str(cell).strip() for cell in row]
+        while cells and not cells[-1]:
+            cells.pop()
+        if any(cells):
             lines.append(" | ".join(cells))
     return lines
 
@@ -250,6 +253,17 @@ def load_papers_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return papers
 
 
+def _load_hf_dataset(**kwargs: Any) -> Any:
+    """Import `datasets` lazily and load `allenai/qasper` from the Hub."""
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'datasets' package is required. Install dependencies via `pip install -r requirements.txt`."
+        ) from exc
+    return load_dataset("allenai/qasper", **kwargs)
+
+
 def load_qasper_subset(
     split: str = "validation",
     max_papers: int = 100,
@@ -258,30 +272,38 @@ def load_qasper_subset(
     """Load a subset of `allenai/qasper` from Hugging Face Datasets.
 
     The Hub's auto-converted Parquet data is used, so the dataset's remote
-    loading script is never executed. Set ``revision`` (or the
-    ``PAPERLENS_QASPER_REVISION`` environment variable) to a commit hash for
-    fully reproducible evaluation runs.
+    loading script is never executed. ``revision`` (or the
+    ``PAPERLENS_QASPER_REVISION`` environment variable) pins a commit for
+    reproducible evaluation runs; it must be a commit on the
+    ``refs/convert/parquet`` branch, since commits on ``main`` only exist
+    alongside the dataset script.
     """
     if max_papers <= 0:
         raise ValueError("max_papers must be a positive integer.")
 
-    try:
-        from datasets import load_dataset
-    except ImportError as exc:
-        raise RuntimeError(
-            "The 'datasets' package is required. Install dependencies via `pip install -r requirements.txt`."
-        ) from exc
-
     pinned_revision = (
         revision or os.getenv("PAPERLENS_QASPER_REVISION", "")
     ).strip() or None
-    load_kwargs: dict[str, Any] = {"split": f"{split}[:{max_papers}]"}
-    if pinned_revision:
-        load_kwargs["revision"] = pinned_revision
+    load_kwargs: dict[str, Any] = {
+        "split": f"{split}[:{max_papers}]",
+        # Pin to the Parquet conversion branch: unlike `main`, it has no
+        # dataset script, so `datasets` resolves the Parquet files directly
+        # instead of falling back to executing remote code.
+        "revision": pinned_revision or "refs/convert/parquet",
+    }
     try:
-        dataset = load_dataset("allenai/qasper", **load_kwargs)
+        dataset = _load_hf_dataset(**load_kwargs)
     except Exception as exc:
-        raise RuntimeError(f"Failed to load 'allenai/qasper' split '{split}': {exc}") from exc
+        hint = (
+            " A pinned PAPERLENS_QASPER_REVISION must be a commit on the"
+            " 'refs/convert/parquet' branch; commits on 'main' require the"
+            " dataset script."
+            if pinned_revision
+            else ""
+        )
+        raise RuntimeError(
+            f"Failed to load 'allenai/qasper' split '{split}': {exc}{hint}"
+        ) from exc
     papers = [dict(row) for row in dataset]
 
     all_passages: list[Passage] = []

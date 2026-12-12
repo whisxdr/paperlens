@@ -30,6 +30,8 @@ services:
       - "127.0.0.1:8501:8501"
     environment:
       - PAPERLENS_API_URL=http://api:8000
+      # Forwarded to the API as X-API-Key when the deployment sets a key.
+      - PAPERLENS_API_KEY=${PAPERLENS_API_KEY:-}
     depends_on:
       api:
         condition: service_healthy

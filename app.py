@@ -26,6 +26,15 @@ def _api_health() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _api_headers() -> dict[str, str]:
+    """JSON content type plus the API key when the deployment requires one."""
+    headers = {"Content-Type": "application/json"}
+    api_key = os.getenv("PAPERLENS_API_KEY", "").strip()
+    if api_key:
+        headers["X-API-Key"] = api_key
+    return headers
+
+
 def _api_timeout(mode: str) -> int:
     """Per-request timeout; reranking on CPU needs a much longer budget."""
     default = "120" if mode == "hybrid_rerank" else "30"
@@ -85,7 +94,7 @@ if st.button("Search & Answer") and question.strip():
     req = urllib.request.Request(
         url=f"{API_URL}/query",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=_api_headers(),
         method="POST",
     )
     try:

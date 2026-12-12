@@ -129,7 +129,8 @@ def evaluate_modes(
     Each paper's index is built once (dense/reranker stages only when a
     requested mode needs them) and reused for every mode, avoiding the
     repeated passage encoding that per-mode evaluation would incur.
-    Latency is query-only; index build time is excluded.
+    Latency is query-only; index build time and the first (lazy model
+    loading) call per mode are excluded.
 
     When ``failure_sink`` is provided it is called once per missed query
     (no hit in top_k) with a dict describing the miss, for error analysis.
@@ -144,6 +145,7 @@ def evaluate_modes(
         for mode in modes
     }
 
+    warmed: set[str] = set()
     for passages, samples in papers_data:
         if not passages or not samples:
             continue
@@ -154,6 +156,11 @@ def evaluate_modes(
         )
         for sample in samples:
             for mode in modes:
+                if mode not in warmed:
+                    # The first call per mode pays lazy model loading; keep it
+                    # out of the latency means so mode order cannot bias them.
+                    retriever.retrieve(sample.question, mode=mode, top_k=top_k)
+                    warmed.add(mode)
                 start = time.perf_counter()
                 results = retriever.retrieve(sample.question, mode=mode, top_k=top_k)
                 total_ms = (time.perf_counter() - start) * 1000.0

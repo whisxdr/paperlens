@@ -2,12 +2,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from src.ingest import (
     build_demo_papers,
     extract_passages_from_paper,
     extract_qa_samples_from_paper,
     load_papers_jsonl,
+    load_qasper_subset,
 )
 
 
@@ -102,6 +104,30 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(passages[1].paragraph_id, "p2::float0::body")
         self.assertIn("Model | F1", passages[1].text)
         self.assertIn("Ours | 0.9", passages[1].text)
+        # Empty cells keep their column position instead of shifting left.
+        self.assertIn(" | 0.8", passages[1].text)
+
+    def test_extract_table_body_rows_preserve_columns_and_dict_rows(self) -> None:
+        paper = {
+            "id": "p2",
+            "figures_and_tables": [
+                {
+                    "caption": "Table 3: More results.",
+                    "column_names": ["Model", None, "F1"],
+                    "rows": [
+                        ["Ours", None, "0.9"],
+                        {"row": [None, "x", "0.8"], "header": ["A", "B", "C"]},
+                        [None, None, None],
+                    ],
+                }
+            ],
+        }
+        passages = extract_passages_from_paper(paper)
+        lines = passages[1].text.splitlines()
+        self.assertEqual(lines[0], "Model |  | F1")
+        self.assertEqual(lines[1], "Ours |  | 0.9")
+        self.assertEqual(lines[2], " | x | 0.8")
+        self.assertEqual(len(lines), 3)  # the all-empty row is skipped
 
     def test_qa_evidence_groups_preserve_annotations(self) -> None:
         paper = {
@@ -159,6 +185,46 @@ class TestIngest(unittest.TestCase):
             path.write_text('{"id": "p1"}\n{"id": " p1 "}\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Duplicate paper id 'p1'"):
                 load_papers_jsonl(path)
+
+
+class TestLoadQasperSubset(unittest.TestCase):
+    def test_defaults_to_parquet_export_revision(self) -> None:
+        env = {"PAPERLENS_QASPER_REVISION": ""}
+        with mock.patch.dict("os.environ", env), mock.patch(
+            "src.ingest._load_hf_dataset", return_value=[]
+        ) as loader:
+            papers, passages, samples = load_qasper_subset(max_papers=3)
+        self.assertEqual((papers, passages, samples), ([], [], []))
+        self.assertEqual(loader.call_args.kwargs["revision"], "refs/convert/parquet")
+        self.assertEqual(loader.call_args.kwargs["split"], "validation[:3]")
+
+    def test_revision_from_env_is_pinned(self) -> None:
+        env = {"PAPERLENS_QASPER_REVISION": "abc123"}
+        with mock.patch.dict("os.environ", env), mock.patch(
+            "src.ingest._load_hf_dataset", return_value=[]
+        ) as loader:
+            load_qasper_subset()
+        self.assertEqual(loader.call_args.kwargs["revision"], "abc123")
+
+    def test_revision_argument_overrides_env(self) -> None:
+        env = {"PAPERLENS_QASPER_REVISION": "env-sha"}
+        with mock.patch.dict("os.environ", env), mock.patch(
+            "src.ingest._load_hf_dataset", return_value=[]
+        ) as loader:
+            load_qasper_subset(revision="arg-sha")
+        self.assertEqual(loader.call_args.kwargs["revision"], "arg-sha")
+
+    def test_load_failure_mentions_pin_hint(self) -> None:
+        env = {"PAPERLENS_QASPER_REVISION": "abc123"}
+        with mock.patch.dict("os.environ", env), mock.patch(
+            "src.ingest._load_hf_dataset", side_effect=ValueError("boom")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "refs/convert/parquet"):
+                load_qasper_subset()
+
+    def test_rejects_non_positive_max_papers(self) -> None:
+        with self.assertRaises(ValueError):
+            load_qasper_subset(max_papers=0)
 
 
 if __name__ == "__main__":

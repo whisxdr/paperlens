@@ -104,8 +104,8 @@ def validate_citations(
     allowed_set = set(allowed_paragraph_ids)
     # Bracketed prose such as [Section 3] or [1] is a reference, not a
     # paragraph citation. A token counts as a citation when it matches a
-    # retrieved ID or looks like an identifier (whitespace-free, with a digit,
-    # underscore or "::" separator).
+    # retrieved ID or looks like an identifier (whitespace-free, containing
+    # the "::" separator).
     raw_citations = [c.strip() for c in _CITATION_PATTERN.findall(cleaned)]
     citations = tuple(
         dict.fromkeys(c for c in raw_citations if c in allowed_set or _looks_like_id(c))
