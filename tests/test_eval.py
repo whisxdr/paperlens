@@ -6,10 +6,12 @@ import unittest
 from eval.run_eval import (
     compute_evidence_recall,
     compute_query_metrics,
+    compute_sample_evidence_recall,
     evaluate_mode,
     evaluate_modes,
 )
 from src.ingest import (
+    QASample,
     build_demo_papers,
     extract_passages_from_paper,
     extract_qa_samples_from_paper,
@@ -68,6 +70,24 @@ class TestEvaluateModes(unittest.TestCase):
             ["Introduction"], ["Introduction We propose a novel transformer."]
         )
         self.assertEqual(recall, 0.0)
+
+    def test_float_evidence_matches_caption_chunk(self) -> None:
+        hit, rr = compute_query_metrics(
+            ["Table 1: Data Statistics."],
+            ["FLOAT SELECTED: Table 1: Data Statistics."],
+        )
+        self.assertEqual((hit, rr), (1, 1.0))
+
+    def test_evidence_recall_uses_best_annotation_group(self) -> None:
+        sample = QASample(
+            paper_id="p",
+            question_id="q",
+            question="Q?",
+            evidences=("A.", "B."),
+            evidence_groups=(("A.",), ("B.",)),
+        )
+        # The union would score 0.5; the best annotation group is fully hit.
+        self.assertEqual(compute_sample_evidence_recall(["A."], sample), 1.0)
 
     def test_evidence_recall_counts_gold_paragraphs(self) -> None:
         (metrics,) = evaluate_modes(_demo_papers_data(), ["bm25"], top_k=5)

@@ -19,7 +19,7 @@ import time
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from src.generator import GroundedGenerator
@@ -63,7 +63,12 @@ class PassageDTO(BaseModel):
 class QueryResponse(BaseModel):
     answer: str
     abstained: bool
-    citations_valid: bool
+    citations_valid: bool = Field(
+        description=(
+            "Whether every cited [paragraph_id] belongs to a retrieved passage. "
+            "This checks citation references, not factual entailment."
+        )
+    )
     invalid_citations: list[str]
     latency_ms: float
     passages: list[PassageDTO]
@@ -80,6 +85,18 @@ class HealthResponse(BaseModel):
 
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    """Enforce PAPERLENS_API_KEY on /query when the variable is configured.
+
+    The service stays unauthenticated when no key is set (demo default), but a
+    key makes an internet-facing deployment safe(r) against casual abuse.
+    /health remains public so health checks and the UI can discover modes.
+    """
+    expected = os.getenv("PAPERLENS_API_KEY", "").strip()
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Missing or invalid API key.")
 
 
 def _init_default_retriever() -> HybridRAGRetriever:
@@ -156,7 +173,11 @@ def health() -> HealthResponse:
     )
 
 
-@app.post("/query", response_model=QueryResponse)
+@app.post(
+    "/query",
+    response_model=QueryResponse,
+    dependencies=[Depends(require_api_key)],
+)
 def query_papers(req: QueryRequest) -> QueryResponse:
     start = time.perf_counter()
     try:

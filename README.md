@@ -68,7 +68,9 @@ Or run both via Docker Compose:
 ```bash
 docker compose up --build
 ```
-`.env` is optional for Compose: the API starts with built-in defaults when it is absent. Model downloads are kept in the `hf-cache` named volume, and the UI waits for the API `/health` check before starting.
+`.env` is optional for Compose: the API starts with built-in defaults when it is absent. Both services bind to `127.0.0.1` only (port `8000` for the API, `8501` for the UI), so nothing is reachable from your network unless you edit `docker-compose.yml`. Model downloads are kept in the `hf-cache` named volume, and the UI waits for the API `/health` check before starting.
+
+To serve your own corpus in Compose, place the JSONL file at `./data/papers.jsonl` (mounted read-only as `/data`) and set `PAPERLENS_PAPERS_PATH=/data/papers.jsonl` in `.env`. To require a key on `/query`, set `PAPERLENS_API_KEY=<secret>` and send it as the `X-API-Key` header; `/health` stays public.
 
 ### API retrieval backend
 
@@ -82,11 +84,13 @@ PAPERLENS_ENABLE_RERANKER=true   # optional, on top of dense
 
 `GET /health` reports the default query mode (`default_query_mode`, always `bm25` to match the `/query` default), the modes the loaded backend can serve (`available_modes`), `dense_enabled`, `reranker_enabled`, and whether an LLM endpoint is configured (`llm_configured`). The Streamlit UI surfaces API errors instead of crashing, and its **Extractive only** checkbox chooses between citing the top passage and calling the LLM.
 
-By default the API indexes the built-in 4-passage demo fixture. Set `PAPERLENS_PAPERS_PATH` to a JSON Lines file (one QASPER-like paper record per line, as returned by `load_qasper_subset`) to serve your own corpus; a missing or malformed file fails at startup instead of silently serving the demo data.
+By default the API indexes the built-in 4-passage demo fixture. Set `PAPERLENS_PAPERS_PATH` to a JSON Lines file (one QASPER-like paper record per line, as returned by `load_qasper_subset`) to serve your own corpus; records must have unique, non-blank `id` values, and a missing or malformed file fails at startup instead of silently serving the demo data.
+
+`/query` responses include `citations_valid`, which reports only whether each `[paragraph_id]` citation refers to a retrieved passage — it does not verify that the passage entails the generated claim. When `PAPERLENS_API_KEY` is set, `/query` requires a matching `X-API-Key` header and returns 401 otherwise.
 
 ## Benchmark results
 
-Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank --threads 4` on the first 100 `validation` papers of `allenai/qasper` (264 questions with ground-truth evidence). Latency is query-only (index build excluded), CPU-only with 4 torch threads; dense/rerank latencies are machine-dependent and the cross-encoder dominates.
+Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank --threads 4` on the first 100 `validation` papers of `allenai/qasper` (264 questions with ground-truth evidence), using `bge-small-en-v1.5` for dense retrieval and `bge-reranker-base` for reranking. Latency is query-only (index build excluded), CPU-only with 4 torch threads on a Qualcomm Snapdragon X X126100 (Oryon) with 15.6 GB RAM; dense/rerank latencies are machine-dependent and the cross-encoder dominates. The QASPER revision is not pinned by default: set `PAPERLENS_QASPER_REVISION` to a dataset commit hash to reproduce a run exactly, since the Hub's default revision can change.
 
 | Retrieval Mode | Queries | Hit@5 | Evidence Recall@5 | MRR | Mean Latency (ms) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -103,7 +107,7 @@ Re-run the benchmark anytime with the command above; update this table with the 
 
 From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25, 84 dense, 93 hybrid_rrf, 102 hybrid_rerank; 39 questions missed by every mode; the dump predates the current matcher, so per-mode counts are off by a couple of queries):
 
-1. **Tables & figures (46 unique questions).** Gold evidence is often table content that text extraction flattens, e.g. *"What accuracy does the proposed system achieve?"* whose gold is `FLOAT SELECTED: Table 2: Main results on the DL-PS data.` The retrieved top-1 is a related method paragraph, never the table. Chunking cannot fix this without structured table extraction.
+1. **Tables & figures (46 unique questions).** Gold evidence is often table content that text extraction flattens, e.g. *"What accuracy does the proposed system achieve?"* whose gold is `FLOAT SELECTED: Table 2: Main results on the DL-PS data.` The retrieved top-1 is a related method paragraph, never the table. Float captions (and table bodies when QASPER provides rows) are now indexed as their own passages, so this count predates that change and should shrink on the next run; questions whose answer lives inside a table body rather than its caption remain hard.
 2. **Multi-hop evidence (60 unique questions).** Questions like *"did they use a crowdsourcing platform for manual annotations?"* carry 3 gold paragraphs spread across sections; Top-5 retrieval rarely returns all of them, and Hit@5 counts a query as a hit only if one evidence paragraph appears.
 3. **Lexical vs. semantic mismatch.** *"What predictive model do they build?"* is missed by all modes: BM25 matches the paper's topic words while the gold paragraph (`logistic regression ... bag-of-words`) uses different vocabulary. Conversely, 15 questions are BM25-only misses that dense hits (e.g. *"What does KBQA abbreviate for"*), which is where dense's +11.4 Hit@5 points come from.
 4. **Reranker demotion.** `hybrid_rerank` loses 6.1 Hit@5 points vs. `dense`: the cross-encoder sometimes pushes a gold passage out of the top-5 that RRF had ranked inside it. The rerank gain would need a harder slice (where fused candidates are noisy) or a stronger cross-encoder to show.
@@ -115,10 +119,12 @@ From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25
 - **Retrieval metrics are evidence-substring based.** QASPER gold evidence is matched as normalized text (case/whitespace-insensitive) against retrieved paragraphs, not by paragraph ID; a truncated chunk must be at least 40 characters to count, so heading-only chunks are not hits. A paraphrase of the gold passage still scores as a miss.
 - **No answer-quality metric yet.** The harness scores retrieval only; answer faithfulness relies on citation validation. QASPER's official extractive-span token-F1 and yes/no accuracy are computable offline, but they are not implemented here.
 - **Uncalibrated abstention thresholds.** Only non-positive scores trigger abstention; dense cosine and reranker logits need per-mode thresholds measured on the eval set.
-- **QASPER loading executes the dataset script.** `load_qasper_subset` uses `trust_remote_code=True` with `datasets==3.2.0`; switching to the Hub's auto-converted parquet revision is planned.
-- **Single-process serving.** The FastAPI app loads the corpus and models in-process; there is no authentication, rate limiting, or index persistence, so it is a demo service rather than a production deployment.
+- **QASPER revision is not pinned by default.** Loading uses the Hub's auto-converted Parquet data (the dataset's remote loading script is never executed), but the default revision tracks the Hub, so benchmark numbers can shift if the dataset is updated; set `PAPERLENS_QASPER_REVISION` to a commit hash to reproduce a run exactly.
+- **Single-process serving.** The FastAPI app loads the corpus and models in-process; authentication is at most a single static API key (`PAPERLENS_API_KEY`, off by default) with no rate limiting, and there is no index persistence, so it is a demo service rather than a production deployment.
 - **Reranker parameters are library defaults.** `bge-reranker-base` is used without warm-up or tuned batching, which contributes to the high CPU latency.
 
 ## License
 
 MIT - see [LICENSE](LICENSE).
+
+The QASPER dataset is distributed by AI2 under CC BY 4.0; PaperLens downloads it at runtime and does not redistribute it.

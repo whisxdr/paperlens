@@ -69,22 +69,95 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(samples[0].question_id, "p1::q1")
         self.assertEqual(samples[0].evidences, ("Gold passage.",))
 
+    def test_extract_figures_and_tables_columnar(self) -> None:
+        paper = {
+            "id": "p1",
+            "title": "T",
+            "full_text": {"section_name": [], "paragraphs": []},
+            "figures_and_tables": {
+                "caption": ["Table 1: Data Statistics.", "Figure 1: Architecture."],
+                "file": ["a.png", "b.png"],
+            },
+        }
+        passages = extract_passages_from_paper(paper)
+        self.assertEqual(
+            [p.paragraph_id for p in passages], ["p1::float0", "p1::float1"]
+        )
+        self.assertEqual(passages[0].text, "Table 1: Data Statistics.")
+        self.assertEqual(passages[0].section_name, "Figure/Table")
+
+    def test_extract_table_body_rows(self) -> None:
+        paper = {
+            "id": "p2",
+            "figures_and_tables": [
+                {
+                    "caption": "Table 2: Results.",
+                    "column_names": ["Model", "F1"],
+                    "rows": [["Ours", "0.9"], [None, "0.8"]],
+                }
+            ],
+        }
+        passages = extract_passages_from_paper(paper)
+        self.assertEqual(len(passages), 2)
+        self.assertEqual(passages[1].paragraph_id, "p2::float0::body")
+        self.assertIn("Model | F1", passages[1].text)
+        self.assertIn("Ours | 0.9", passages[1].text)
+
+    def test_qa_evidence_groups_preserve_annotations(self) -> None:
+        paper = {
+            "id": "p1",
+            "qas": {
+                "question_id": ["q1"],
+                "question": ["Q?"],
+                "answers": [
+                    {
+                        "answer": [
+                            {"evidence": ["A1.", "A2."]},
+                            {"evidence": ["B1."]},
+                            {"evidence": ["A1."]},
+                        ]
+                    }
+                ],
+            },
+        }
+        (sample,) = extract_qa_samples_from_paper(paper)
+        self.assertEqual(sample.evidences, ("A1.", "A2.", "B1."))
+        self.assertEqual(
+            sample.evidence_groups, (("A1.", "A2."), ("B1.",), ("A1.",))
+        )
+
     def test_load_papers_jsonl_skips_blank_lines(self) -> None:
         paper = build_demo_papers()[0]
+        second = {**paper, "id": "demo-002"}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "papers.jsonl"
             path.write_text(
-                json.dumps(paper) + "\n\n" + json.dumps(paper) + "\n", encoding="utf-8"
+                json.dumps(paper) + "\n\n" + json.dumps(second) + "\n", encoding="utf-8"
             )
             loaded = load_papers_jsonl(path)
         self.assertEqual(len(loaded), 2)
         self.assertEqual(loaded[0]["id"], "demo-001")
+        self.assertEqual(loaded[1]["id"], "demo-002")
 
     def test_load_papers_jsonl_reports_bad_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "papers.jsonl"
             path.write_text('{"id": "ok"}\nnot-json\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "line 2"):
+                load_papers_jsonl(path)
+
+    def test_load_papers_jsonl_rejects_missing_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "papers.jsonl"
+            path.write_text('{"title": "no id"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing a non-empty string 'id'"):
+                load_papers_jsonl(path)
+
+    def test_load_papers_jsonl_rejects_duplicate_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "papers.jsonl"
+            path.write_text('{"id": "p1"}\n{"id": " p1 "}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate paper id 'p1'"):
                 load_papers_jsonl(path)
 
 

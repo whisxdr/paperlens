@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,12 +22,91 @@ class Passage:
 
 @dataclass(frozen=True)
 class QASample:
-    """An evaluation question paired with ground-truth evidence paragraphs."""
+    """An evaluation question paired with ground-truth evidence paragraphs.
+
+    ``evidences`` is the deduplicated union across answer annotations;
+    ``evidence_groups`` preserves each annotation's own evidence set so
+    evaluation can score the best-matching annotation instead of the union.
+    """
 
     paper_id: str
     question_id: str
     question: str
     evidences: tuple[str, ...]
+    evidence_groups: tuple[tuple[str, ...], ...] = ()
+
+
+def _render_table_rows(rows: Any, column_names: Any) -> list[str]:
+    """Render table rows as plain lines, tolerating nulls and ragged shapes."""
+    lines: list[str] = []
+    header = [
+        str(name).strip()
+        for name in (column_names or [])
+        if name is not None and str(name).strip()
+    ]
+    if header:
+        lines.append(" | ".join(header))
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)):
+            continue
+        cells = [
+            str(cell).strip()
+            for cell in row
+            if cell is not None and str(cell).strip()
+        ]
+        if cells:
+            lines.append(" | ".join(cells))
+    return lines
+
+
+def _extract_figures_and_tables(
+    paper: dict[str, Any], paper_id: str, paper_title: str
+) -> list[Passage]:
+    """Index figure/table captions (and table bodies when present) as passages.
+
+    QASPER keeps figures and tables outside ``full_text.paragraphs``, and its
+    gold evidence for them is the caption prefixed with ``FLOAT SELECTED: ``.
+    Captions are therefore stored verbatim in their own passage so evidence
+    matching can find them; table rows become a second searchable passage.
+    Both the Hub's columnar ``{caption, file}`` shape and the original
+    script's list-of-structs shape are supported.
+    """
+    floats = paper.get("figures_and_tables") or []
+    entries: list[dict[str, Any]]
+    if isinstance(floats, dict):
+        entries = [
+            {"caption": caption} for caption in (floats.get("caption") or [])
+        ]
+    elif isinstance(floats, list):
+        entries = [entry for entry in floats if isinstance(entry, dict)]
+    else:
+        entries = []
+
+    passages: list[Passage] = []
+    for idx, entry in enumerate(entries):
+        caption = str(entry.get("caption") or "").strip()
+        if caption:
+            passages.append(
+                Passage(
+                    paper_id=paper_id,
+                    paper_title=paper_title,
+                    section_name="Figure/Table",
+                    paragraph_id=f"{paper_id}::float{idx}",
+                    text=caption,
+                )
+            )
+        body_lines = _render_table_rows(entry.get("rows"), entry.get("column_names"))
+        if body_lines:
+            passages.append(
+                Passage(
+                    paper_id=paper_id,
+                    paper_title=paper_title,
+                    section_name="Table body",
+                    paragraph_id=f"{paper_id}::float{idx}::body",
+                    text="\n".join(body_lines),
+                )
+            )
+    return passages
 
 
 def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
@@ -67,6 +147,7 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
                     text=cleaned,
                 )
             )
+    passages.extend(_extract_figures_and_tables(paper, paper_id, paper_title))
     return passages
 
 
@@ -95,16 +176,24 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
 
         evidence_set: list[str] = []
         seen: set[str] = set()
+        evidence_groups: list[tuple[str, ...]] = []
         for ans in raw_answers:
             if not isinstance(ans, dict):
                 continue
+            group: list[str] = []
             for ev in ans.get("evidence") or []:
                 if ev is None:
                     continue
                 ev_clean = str(ev).strip()
-                if ev_clean and ev_clean not in seen:
+                if not ev_clean:
+                    continue
+                if ev_clean not in group:
+                    group.append(ev_clean)
+                if ev_clean not in seen:
                     seen.add(ev_clean)
                     evidence_set.append(ev_clean)
+            if group:
+                evidence_groups.append(tuple(group))
 
         if evidence_set:
             samples.append(
@@ -113,6 +202,7 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
                     question_id=q_id,
                     question=q_text,
                     evidences=tuple(evidence_set),
+                    evidence_groups=tuple(evidence_groups),
                 )
             )
     return samples
@@ -121,13 +211,17 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
 def load_papers_jsonl(path: str | Path) -> list[dict[str, Any]]:
     """Load QASPER-like paper records from a UTF-8 JSON Lines file.
 
-    Blank lines are ignored; every other line must be a JSON object.
+    Blank lines are ignored; every other line must be a JSON object carrying a
+    non-empty, unique string ``id`` (paper IDs are part of every passage ID, so
+    duplicates would collide in fused retrieval results).
 
     Raises:
         FileNotFoundError: If ``path`` does not exist.
-        ValueError: If a line is not valid JSON or not a JSON object.
+        ValueError: If a line is not valid JSON, not a JSON object, or has a
+            missing/duplicate paper ID.
     """
     papers: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     with open(path, encoding="utf-8") as fh:
         for line_no, line in enumerate(fh, start=1):
             stripped = line.strip()
@@ -141,14 +235,33 @@ def load_papers_jsonl(path: str | Path) -> list[dict[str, Any]]:
                 ) from exc
             if not isinstance(record, dict):
                 raise ValueError(f"Expected a JSON object on line {line_no} of {path}.")
-            papers.append(record)
+            paper_id = record.get("id")
+            if not isinstance(paper_id, str) or not paper_id.strip():
+                raise ValueError(
+                    f"Paper on line {line_no} of {path} is missing a non-empty string 'id'."
+                )
+            normalized_id = paper_id.strip()
+            if normalized_id in seen_ids:
+                raise ValueError(
+                    f"Duplicate paper id '{normalized_id}' on line {line_no} of {path}."
+                )
+            seen_ids.add(normalized_id)
+            papers.append({**record, "id": normalized_id})
     return papers
 
 
 def load_qasper_subset(
-    split: str = "validation", max_papers: int = 100
+    split: str = "validation",
+    max_papers: int = 100,
+    revision: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[Passage], list[QASample]]:
-    """Load a subset of `allenai/qasper` from Hugging Face Datasets."""
+    """Load a subset of `allenai/qasper` from Hugging Face Datasets.
+
+    The Hub's auto-converted Parquet data is used, so the dataset's remote
+    loading script is never executed. Set ``revision`` (or the
+    ``PAPERLENS_QASPER_REVISION`` environment variable) to a commit hash for
+    fully reproducible evaluation runs.
+    """
     if max_papers <= 0:
         raise ValueError("max_papers must be a positive integer.")
 
@@ -159,12 +272,14 @@ def load_qasper_subset(
             "The 'datasets' package is required. Install dependencies via `pip install -r requirements.txt`."
         ) from exc
 
+    pinned_revision = (
+        revision or os.getenv("PAPERLENS_QASPER_REVISION", "")
+    ).strip() or None
+    load_kwargs: dict[str, Any] = {"split": f"{split}[:{max_papers}]"}
+    if pinned_revision:
+        load_kwargs["revision"] = pinned_revision
     try:
-        # allenai/qasper ships a loading script; datasets>=3 refuses to run it
-        # without trust_remote_code=True.
-        dataset = load_dataset(
-            "allenai/qasper", split=f"{split}[:{max_papers}]", trust_remote_code=True
-        )
+        dataset = load_dataset("allenai/qasper", **load_kwargs)
     except Exception as exc:
         raise RuntimeError(f"Failed to load 'allenai/qasper' split '{split}': {exc}") from exc
     papers = [dict(row) for row in dataset]

@@ -39,10 +39,18 @@ def _api_timeout(mode: str) -> int:
 health = _api_health()
 available_modes = health.get("available_modes") if health else None
 if not isinstance(available_modes, list) or not available_modes:
-    available_modes = ["bm25", "dense", "hybrid_rrf", "hybrid_rerank"]
+    # Fail closed: the API defaults to BM25-only, so never offer neural modes
+    # whose availability could not be confirmed.
+    st.warning(
+        "Could not confirm API capabilities; offering BM25 only. "
+        "Is the PaperLens API running?"
+        if health is None
+        else "The API reported no retrieval modes; offering BM25 only."
+    )
+    available_modes = ["bm25"]
 default_mode = str(health.get("default_query_mode", "bm25")) if health else "bm25"
 if default_mode not in available_modes:
-    default_mode = available_modes[0]
+    default_mode = "bm25" if "bm25" in available_modes else available_modes[0]
 mode = st.selectbox(
     "Retrieval Mode", available_modes, index=available_modes.index(default_mode)
 )

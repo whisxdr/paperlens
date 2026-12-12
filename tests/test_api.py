@@ -102,6 +102,28 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(resp.status_code, 502)
         self.assertIn("LLM unavailable", resp.json()["detail"])
 
+    def test_query_requires_api_key_when_configured(self) -> None:
+        with patch.dict(os.environ, {"PAPERLENS_API_KEY": "secret"}):
+            missing = self.client.post(
+                "/query", json={"question": "What fusion constant k is used?"}
+            )
+            wrong = self.client.post(
+                "/query",
+                json={"question": "What fusion constant k is used?"},
+                headers={"X-API-Key": "nope"},
+            )
+            allowed = self.client.post(
+                "/query",
+                json={"question": "What fusion constant k is used?"},
+                headers={"X-API-Key": "secret"},
+            )
+            health = self.client.get("/health")
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(allowed.status_code, 200)
+        # Health stays public for container health checks and the UI.
+        self.assertEqual(health.status_code, 200)
+
     def test_papers_path_env_loads_custom_corpus(self) -> None:
         import json
         import tempfile
