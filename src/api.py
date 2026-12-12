@@ -1,16 +1,29 @@
-"""FastAPI service exposing PaperLens retrieval and grounded QA."""
+"""FastAPI service exposing PaperLens retrieval and grounded QA.
+
+The retriever defaults to BM25-only so the service starts instantly without
+model downloads. Set PAPERLENS_ENABLE_DENSE=true (and optionally
+PAPERLENS_ENABLE_RERANKER=true) to also load the embedding / cross-encoder
+models; EMBEDDING_MODEL and RERANKER_MODEL override the model names.
+"""
 
 from __future__ import annotations
 
+import logging
+import os
 import time
 from typing import Literal
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from src.generator import GroundedGenerator
 from src.ingest import Passage, build_demo_papers, extract_passages_from_paper
 from src.retriever import HybridRAGRetriever, RetrievalMode
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="PaperLens Hybrid RAG API", version="1.0.0")
 
@@ -38,20 +51,60 @@ class QueryResponse(BaseModel):
     passages: list[PassageDTO]
 
 
+class HealthResponse(BaseModel):
+    status: Literal["ok"]
+    retrieval_mode: str
+    dense_enabled: bool
+    reranker_enabled: bool
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _init_default_retriever() -> HybridRAGRetriever:
     passages: list[Passage] = []
     for paper in build_demo_papers():
         passages.extend(extract_passages_from_paper(paper))
-    return HybridRAGRetriever(passages, enable_dense=False, enable_reranker=False)
+
+    enable_dense = _env_flag("PAPERLENS_ENABLE_DENSE")
+    # The reranker only makes sense on top of dense+hybrid retrieval.
+    enable_reranker = enable_dense and _env_flag("PAPERLENS_ENABLE_RERANKER")
+    try:
+        return HybridRAGRetriever(
+            passages,
+            embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5"),
+            reranker_model=os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-base"),
+            enable_dense=enable_dense,
+            enable_reranker=enable_reranker,
+        )
+    except RuntimeError as exc:
+        # Missing deps or failed model download: degrade to BM25-only instead
+        # of crashing the API. Dense modes then fail with a clear 400.
+        logger.warning("Falling back to BM25-only retrieval: %s", exc)
+        return HybridRAGRetriever(passages, enable_dense=False, enable_reranker=False)
 
 
 _RETRIEVER = _init_default_retriever()
 _GENERATOR = GroundedGenerator()
 
 
-@app.get("/health")
-def health() -> dict[str, Literal["ok"]]:
-    return {"status": "ok"}
+def _default_retrieval_mode() -> str:
+    if _RETRIEVER.reranker is not None:
+        return "hybrid_rerank"
+    if _RETRIEVER.dense is not None:
+        return "hybrid_rrf"
+    return "bm25"
+
+
+@app.get("/health", response_model=HealthResponse)
+def health() -> HealthResponse:
+    return HealthResponse(
+        status="ok",
+        retrieval_mode=_default_retrieval_mode(),
+        dense_enabled=_RETRIEVER.dense is not None,
+        reranker_enabled=_RETRIEVER.reranker is not None,
+    )
 
 
 @app.post("/query", response_model=QueryResponse)

@@ -118,7 +118,14 @@ def load_qasper_subset(
             "The 'datasets' package is required. Install dependencies via `pip install -r requirements.txt`."
         ) from exc
 
-    dataset = load_dataset("allenai/qasper", split=f"{split}[:{max_papers}]")
+    try:
+        # allenai/qasper ships a loading script; datasets>=3 refuses to run it
+        # without trust_remote_code=True.
+        dataset = load_dataset(
+            "allenai/qasper", split=f"{split}[:{max_papers}]", trust_remote_code=True
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load 'allenai/qasper' split '{split}': {exc}") from exc
     papers = [dict(row) for row in dataset]
 
     all_passages: list[Passage] = []

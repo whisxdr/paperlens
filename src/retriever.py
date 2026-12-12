@@ -1,4 +1,8 @@
-"""Explicit BM25, Dense FAISS, Reciprocal Rank Fusion (RRF), and Cross-Encoder retrieval."""
+"""Explicit BM25, Dense FAISS, Reciprocal Rank Fusion (RRF), and Cross-Encoder retrieval.
+
+BM25 Okapi scoring is implemented directly in Python (no rank_bm25 dependency);
+dense and rerank stages use sentence-transformers + FAISS.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 from src.ingest import Passage
 
@@ -30,7 +34,7 @@ class RetrievalResult:
 
 
 class BM25Retriever:
-    """Transparent BM25 Okapi retriever (uses rank_bm25 if installed, else pure Python)."""
+    """Transparent BM25 Okapi retriever implemented in pure Python."""
 
     def __init__(self, passages: Sequence[Passage], k1: float = 1.5, b: float = 0.75) -> None:
         if not passages:
@@ -81,6 +85,10 @@ class BM25Retriever:
 class DenseRetriever:
     """Dense bi-encoder retriever backed by SentenceTransformers and FAISS."""
 
+    # Shared across instances so eval loops over many papers (and API restarts)
+    # don't reload the same weights from disk every time.
+    _model_cache: dict[str, Any] = {}
+
     def __init__(
         self,
         passages: Sequence[Passage],
@@ -97,7 +105,11 @@ class DenseRetriever:
             ) from exc
 
         self.passages = list(passages)
-        self._model = SentenceTransformer(model_name)
+        cached = DenseRetriever._model_cache.get(model_name)
+        if cached is None:
+            cached = SentenceTransformer(model_name)
+            DenseRetriever._model_cache[model_name] = cached
+        self._model = cached
         embeddings = self._model.encode(
             [p.text for p in self.passages],
             normalize_embeddings=True,
@@ -154,12 +166,19 @@ def reciprocal_rank_fusion(
 class CrossEncoderReranker:
     """Cross-encoder reranker for final top-K precision."""
 
+    # See DenseRetriever: shared weights avoid repeated disk loads.
+    _model_cache: dict[str, Any] = {}
+
     def __init__(self, model_name: str = "BAAI/bge-reranker-base") -> None:
         try:
             from sentence_transformers import CrossEncoder
         except ImportError as exc:
             raise RuntimeError("CrossEncoderReranker requires 'sentence-transformers'.") from exc
-        self._model = CrossEncoder(model_name)
+        cached = CrossEncoderReranker._model_cache.get(model_name)
+        if cached is None:
+            cached = CrossEncoder(model_name)
+            CrossEncoderReranker._model_cache[model_name] = cached
+        self._model = cached
 
     def rerank(
         self, query: str, candidates: Sequence[RetrievalResult], top_k: int = 5

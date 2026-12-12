@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import os
-import urllib.request
 import json
+import os
+import urllib.error
+import urllib.request
 
 import streamlit as st
 
@@ -27,8 +28,20 @@ if st.button("Search & Answer") and question.strip():
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(detail).get("detail", detail)
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        st.error(f"API returned {exc.code}: {detail}")
+        st.stop()
+    except (urllib.error.URLError, TimeoutError) as exc:
+        st.error(f"Could not reach the PaperLens API at {API_URL}: {exc}")
+        st.stop()
 
     st.subheader("Grounded Answer")
     st.write(data["answer"])

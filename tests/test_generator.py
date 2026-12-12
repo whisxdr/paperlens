@@ -24,6 +24,13 @@ class TestGenerator(unittest.TestCase):
         self.assertTrue(res.is_valid)
         self.assertTrue(res.abstained)
 
+    def test_empty_results_abstains(self) -> None:
+        gen = GroundedGenerator()
+        resp = gen.generate("What is k?", [], use_extractive_fallback=False)
+        self.assertEqual(resp.answer, ABSTENTION_TEXT)
+        self.assertTrue(resp.validation.abstained)
+        self.assertTrue(resp.validation.is_valid)
+
     def test_extractive_fallback_produces_valid_citation(self) -> None:
         gen = GroundedGenerator()
         results = [RetrievalResult(self.passages[1], 5.0, "bm25")]
