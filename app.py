@@ -31,6 +31,9 @@ if st.button("Search & Answer") and question.strip():
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        st.error(f"The PaperLens API returned invalid JSON: {exc}")
+        st.stop()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         try:
@@ -43,10 +46,14 @@ if st.button("Search & Answer") and question.strip():
         st.error(f"Could not reach the PaperLens API at {API_URL}: {exc}")
         st.stop()
 
+    if not isinstance(data, dict) or "answer" not in data or "passages" not in data:
+        st.error("The PaperLens API returned an unexpected response shape.")
+        st.stop()
+
     st.subheader("Grounded Answer")
     st.write(data["answer"])
     st.caption(
-        f"Latency: {data['latency_ms']} ms | Citations Valid: {data['citations_valid']} | Abstained: {data['abstained']}"
+        f"Latency: {data.get('latency_ms', '?')} ms | Citations Valid: {data.get('citations_valid', '?')} | Abstained: {data.get('abstained', '?')}"
     )
 
     st.subheader("Retrieved Evidence Passages")

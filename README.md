@@ -79,6 +79,8 @@ PAPERLENS_ENABLE_RERANKER=true   # optional, on top of dense
 
 `GET /health` reports the active backend (`retrieval_mode`, `dense_enabled`, `reranker_enabled`). The Streamlit UI surfaces API errors instead of crashing.
 
+By default the API indexes the built-in 4-passage demo fixture. Set `PAPERLENS_PAPERS_PATH` to a JSON Lines file (one QASPER-like paper record per line, as returned by `load_qasper_subset`) to serve your own corpus; a missing or malformed file fails at startup instead of silently serving the demo data.
+
 ## Benchmark results
 
 Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf hybrid_rerank --threads 4` on the first 100 `validation` papers of `allenai/qasper` (264 questions with ground-truth evidence). Latency is query-only (index build excluded), CPU-only with 4 torch threads; dense/rerank latencies are machine-dependent and the cross-encoder dominates.

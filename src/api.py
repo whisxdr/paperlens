@@ -1,5 +1,9 @@
 """FastAPI service exposing PaperLens retrieval and grounded QA.
 
+By default the service indexes the built-in demo fixture. Set
+PAPERLENS_PAPERS_PATH to a JSON Lines file of QASPER-like paper records to
+index your own corpus.
+
 The retriever defaults to BM25-only so the service starts instantly without
 model downloads. Set PAPERLENS_ENABLE_DENSE=true (and optionally
 PAPERLENS_ENABLE_RERANKER=true) to also load the embedding / cross-encoder
@@ -15,10 +19,15 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.generator import GroundedGenerator
-from src.ingest import Passage, build_demo_papers, extract_passages_from_paper
+from src.ingest import (
+    Passage,
+    build_demo_papers,
+    extract_passages_from_paper,
+    load_papers_jsonl,
+)
 from src.retriever import HybridRAGRetriever, RetrievalMode
 
 load_dotenv()
@@ -33,6 +42,14 @@ class QueryRequest(BaseModel):
     mode: RetrievalMode = "bm25"
     top_k: int = Field(default=5, ge=1, le=20)
     extractive_only: bool = True
+
+    @field_validator("question")
+    @classmethod
+    def _require_non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise ValueError("question must contain at least 3 non-whitespace characters")
+        return cleaned
 
 
 class PassageDTO(BaseModel):
@@ -63,8 +80,13 @@ def _env_flag(name: str) -> bool:
 
 
 def _init_default_retriever() -> HybridRAGRetriever:
+    # Load the corpus before the model try/except below: a bad corpus path is a
+    # configuration error and must fail loudly, not degrade to an empty index.
+    papers_path = os.getenv("PAPERLENS_PAPERS_PATH", "").strip()
+    raw_papers = load_papers_jsonl(papers_path) if papers_path else build_demo_papers()
+
     passages: list[Passage] = []
-    for paper in build_demo_papers():
+    for paper in raw_papers:
         passages.extend(extract_passages_from_paper(paper))
 
     enable_dense = _env_flag("PAPERLENS_ENABLE_DENSE")
@@ -112,11 +134,17 @@ def query_papers(req: QueryRequest) -> QueryResponse:
     start = time.perf_counter()
     try:
         results = _RETRIEVER.retrieve(req.question, mode=req.mode, top_k=req.top_k)
+    except RuntimeError as exc:
+        # e.g. a dense/rerank mode requested while that stage is disabled.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
         gen = _GENERATOR.generate(
             req.question, results, use_extractive_fallback=req.extractive_only
         )
     except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # The upstream LLM failed; that is not the client's error.
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return QueryResponse(

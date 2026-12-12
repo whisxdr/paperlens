@@ -61,6 +61,39 @@ class TestAPI(unittest.TestCase):
         resp = self.client.post("/query", json={"question": "ab"})
         self.assertEqual(resp.status_code, 422)
 
+    def test_blank_question_rejected(self) -> None:
+        resp = self.client.post("/query", json={"question": "   "})
+        self.assertEqual(resp.status_code, 422)
+
+    def test_generator_failure_returns_502(self) -> None:
+        with patch.object(
+            self.api._GENERATOR, "generate", side_effect=RuntimeError("LLM unavailable")
+        ):
+            resp = self.client.post(
+                "/query",
+                json={"question": "What fusion constant k is used?", "mode": "bm25"},
+            )
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("LLM unavailable", resp.json()["detail"])
+
+    def test_papers_path_env_loads_custom_corpus(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from src.ingest import build_demo_papers
+
+        paper = build_demo_papers()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "papers.jsonl"
+            path.write_text(json.dumps(paper), encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"PAPERLENS_PAPERS_PATH": str(path), "PAPERLENS_ENABLE_DENSE": ""},
+            ):
+                retriever = self.api._init_default_retriever()
+        self.assertEqual(len(retriever.bm25.passages), 4)
+
     def test_dense_model_load_failure_degrades_to_bm25(self) -> None:
         from src.retriever import HybridRAGRetriever
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -102,6 +104,33 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
                 )
             )
     return samples
+
+
+def load_papers_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    """Load QASPER-like paper records from a UTF-8 JSON Lines file.
+
+    Blank lines are ignored; every other line must be a JSON object.
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If a line is not valid JSON or not a JSON object.
+    """
+    papers: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8") as fh:
+        for line_no, line in enumerate(fh, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON on line {line_no} of {path}: {exc}"
+                ) from exc
+            if not isinstance(record, dict):
+                raise ValueError(f"Expected a JSON object on line {line_no} of {path}.")
+            papers.append(record)
+    return papers
 
 
 def load_qasper_subset(
