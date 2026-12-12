@@ -8,6 +8,45 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# bge-small-en-v1.5 and bge-reranker-base truncate input at 512 tokens, so a
+# very long paragraph would silently lose its tail in dense/rerank stages.
+_MAX_PASSAGE_CHARS = 1800
+_PASSAGE_OVERLAP_CHARS = 200
+
+
+def _split_long_text(
+    text: str,
+    max_chars: int = _MAX_PASSAGE_CHARS,
+    overlap: int = _PASSAGE_OVERLAP_CHARS,
+) -> list[str]:
+    """Split text into overlapping chunks of at most ``max_chars`` characters.
+
+    Cuts prefer the last whitespace inside the window so words stay intact,
+    and each chunk starts ``overlap`` characters before the previous cut so
+    evidence straddling a boundary is still retrievable. Text already within
+    the limit is returned unchanged as a single chunk.
+    """
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    while start < len(text):
+        end = min(start + max_chars, len(text))
+        if end < len(text):
+            boundary = text.rfind(" ", start + 1, end)
+            # Snap only when the boundary keeps most of the window. Snapping
+            # to an early space on a long space-free run would make the next
+            # step tiny and emit many nested duplicate chunks.
+            if boundary >= start + max_chars - overlap:
+                end = boundary
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(text):
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
+
 
 @dataclass(frozen=True)
 class Passage:
@@ -27,6 +66,8 @@ class QASample:
     ``evidences`` is the deduplicated union across answer annotations;
     ``evidence_groups`` preserves each annotation's own evidence set so
     evaluation can score the best-matching annotation instead of the union.
+    ``free_form_answers`` and ``yes_no_answers`` keep the reference answers
+    for answer-quality metrics.
     """
 
     paper_id: str
@@ -34,6 +75,8 @@ class QASample:
     question: str
     evidences: tuple[str, ...]
     evidence_groups: tuple[tuple[str, ...], ...] = ()
+    free_form_answers: tuple[str, ...] = ()
+    yes_no_answers: tuple[str, ...] = ()
 
 
 def _render_table_rows(rows: Any, column_names: Any) -> list[str]:
@@ -123,9 +166,15 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
     """
     paper_id = str(paper.get("id") or "unknown")
     paper_title = str(paper.get("title") or "").strip()
-    full_text = paper.get("full_text") or {}
+    full_text = paper.get("full_text")
+    if not isinstance(full_text, dict):
+        full_text = {}
     section_names = full_text.get("section_name") or []
+    if not isinstance(section_names, list):
+        section_names = []
     section_paragraphs = full_text.get("paragraphs") or []
+    if not isinstance(section_paragraphs, list):
+        section_paragraphs = []
 
     passages: list[Passage] = []
     for sec_idx, para_list in enumerate(section_paragraphs):
@@ -141,15 +190,21 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
             if not cleaned:
                 continue
             paragraph_id = f"{paper_id}::s{sec_idx}::p{p_idx}"
-            passages.append(
-                Passage(
-                    paper_id=paper_id,
-                    paper_title=paper_title,
-                    section_name=sec_name,
-                    paragraph_id=paragraph_id,
-                    text=cleaned,
+            parts = _split_long_text(cleaned)
+            for part_idx, part in enumerate(parts):
+                passages.append(
+                    Passage(
+                        paper_id=paper_id,
+                        paper_title=paper_title,
+                        section_name=sec_name,
+                        # Only split paragraphs carry a part suffix, so IDs of
+                        # ordinary paragraphs stay stable.
+                        paragraph_id=(
+                            paragraph_id if len(parts) == 1 else f"{paragraph_id}::part{part_idx}"
+                        ),
+                        text=part,
+                    )
                 )
-            )
     passages.extend(_extract_figures_and_tables(paper, paper_id, paper_title))
     return passages
 
@@ -157,10 +212,16 @@ def extract_passages_from_paper(paper: dict[str, Any]) -> list[Passage]:
 def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
     """Extract questions that have non-empty ground-truth evidence."""
     paper_id = str(paper.get("id") or "unknown")
-    qas = paper.get("qas") or {}
+    qas = paper.get("qas")
+    if not isinstance(qas, dict):
+        qas = {}
     questions = qas.get("question") or []
     question_ids = qas.get("question_id") or []
     answers_list = qas.get("answers") or []
+    if not isinstance(questions, list) or not isinstance(answers_list, list):
+        return []
+    if not isinstance(question_ids, list):
+        question_ids = []
 
     samples: list[QASample] = []
     for idx, question in enumerate(questions):
@@ -180,6 +241,8 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
         evidence_set: list[str] = []
         seen: set[str] = set()
         evidence_groups: list[tuple[str, ...]] = []
+        free_form_answers: list[str] = []
+        yes_no_answers: list[str] = []
         for ans in raw_answers:
             if not isinstance(ans, dict):
                 continue
@@ -198,6 +261,23 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
             if group:
                 evidence_groups.append(tuple(group))
 
+            free_form = str(ans.get("free_form_answer") or "").strip()
+            if not free_form:
+                spans = [str(s).strip() for s in ans.get("extractive_spans") or [] if s]
+                free_form = " ".join(span for span in spans if span)
+            if free_form and free_form not in free_form_answers:
+                free_form_answers.append(free_form)
+
+            raw_yes_no = ans.get("yes_no")
+            if isinstance(raw_yes_no, bool):
+                normalized = "yes" if raw_yes_no else "no"
+            elif isinstance(raw_yes_no, str) and raw_yes_no.strip().casefold() in {"yes", "no"}:
+                normalized = raw_yes_no.strip().casefold()
+            else:
+                normalized = ""
+            if normalized and normalized not in yes_no_answers:
+                yes_no_answers.append(normalized)
+
         if evidence_set:
             samples.append(
                 QASample(
@@ -206,6 +286,8 @@ def extract_qa_samples_from_paper(paper: dict[str, Any]) -> list[QASample]:
                     question=q_text,
                     evidences=tuple(evidence_set),
                     evidence_groups=tuple(evidence_groups),
+                    free_form_answers=tuple(free_form_answers),
+                    yes_no_answers=tuple(yes_no_answers),
                 )
             )
     return samples
@@ -348,7 +430,8 @@ def build_demo_papers() -> list[dict[str, Any]]:
                             {
                                 "evidence": [
                                     "Our pipeline fuses top-20 sparse BM25 results and dense BGE-small vectors using Reciprocal Rank Fusion with k=60."
-                                ]
+                                ],
+                                "free_form_answer": "Reciprocal Rank Fusion with k=60.",
                             }
                         ]
                     },
@@ -357,7 +440,8 @@ def build_demo_papers() -> list[dict[str, Any]]:
                             {
                                 "evidence": [
                                     "A cross-encoder reranker (bge-reranker-base) scores the fused candidates down to top-5."
-                                ]
+                                ],
+                                "free_form_answer": "bge-reranker-base",
                             }
                         ]
                     },

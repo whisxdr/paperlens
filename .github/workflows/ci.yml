@@ -18,3 +18,22 @@ jobs:
         run: pip install -r requirements-dev.txt
       - name: Run tests
         run: python -m pytest -q
+
+  runtime:
+    # The dev requirements above cannot catch a broken runtime pin or a
+    # missing import in the Docker image, so install the real runtime set.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install runtime dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+      - name: Import runtime modules
+        run: |
+          python -c "import faiss, sentence_transformers, streamlit, datasets"
+          python -c "import src.api, eval.run_eval"

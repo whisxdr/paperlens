@@ -32,6 +32,8 @@ services:
       - PAPERLENS_API_URL=http://api:8000
       # Forwarded to the API as X-API-Key when the deployment sets a key.
       - PAPERLENS_API_KEY=${PAPERLENS_API_KEY:-}
+      # Timeout is read by the UI process, so it must be forwarded explicitly.
+      - PAPERLENS_API_TIMEOUT=${PAPERLENS_API_TIMEOUT:-}
     depends_on:
       api:
         condition: service_healthy

@@ -51,7 +51,7 @@ python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 dense hybrid_rrf
     --threads 4 --dump-failures failures.jsonl
 ```
 
-`--threads N` pins the torch CPU thread count (dense/rerank latency is highly sensitive to it) and `--dump-failures PATH` writes one JSON line per missed query (question, retrieved passages, gold evidence) for error analysis.
+`--threads N` pins the torch CPU thread count (dense/rerank latency is highly sensitive to it) and `--dump-failures PATH` writes one JSON line per missed query (question, retrieved passages, gold evidence) for error analysis. `--answer-metrics` adds an answer-quality table for the first `--modes` entry: QASPER-style token F1 over free-form references, yes/no accuracy, and abstention rate, scored with the extractive generator offline (no LLM endpoint needed).
 
 The harness reports **Hit@K** (stored in the `recall_at_k` field for compatibility) — the fraction of queries with at least one gold evidence paragraph in the top-K results — plus **Evidence Recall@K**, the mean fraction of a question's gold paragraphs that were retrieved, and **MRR**.
 
@@ -101,7 +101,7 @@ Measured with `python -m eval.run_eval --num-papers 100 --top-k 5 --modes bm25 d
 
 `dense` beats `bm25` by +11.4 Hit@5 points and +10.2 Evidence Recall@5 points; `hybrid_rrf` lands between the two. The cross-encoder reranker does not pay for itself here (it reorders the RRF top-20 and demotes gold passages): it loses 6.1 Hit@5 points vs. `dense` while costing 11.4 s/query on CPU, impractical without a GPU. Reranking could still help precision on a harder slice or with a stronger cross-encoder, but these numbers do not support the claim.
 
-Re-run the benchmark anytime with the command above; update this table with the fresh numbers.
+Re-run the benchmark anytime with the command above; update this table with the fresh numbers. The table predates long-paragraph splitting and the hybrid abstention guard, so its numbers should be treated as stale until re-measured.
 
 ## Error analysis
 
@@ -117,7 +117,7 @@ From the 394 misses logged by `--dump-failures` on the 264-query slice (115 BM25
 
 - **CPU-only latencies.** Dense and especially cross-encoder reranking are slow on CPU; the API defaults to BM25 so it starts without model downloads, and the neural modes must be enabled explicitly.
 - **Retrieval metrics are evidence-substring based.** QASPER gold evidence is matched as normalized text (case/whitespace-insensitive) against retrieved paragraphs, not by paragraph ID; a truncated chunk must be at least 40 characters to count, so heading-only chunks are not hits. A paraphrase of the gold passage still scores as a miss.
-- **No answer-quality metric yet.** The harness scores retrieval only; answer faithfulness relies on citation validation. QASPER's official extractive-span token-F1 and yes/no accuracy are computable offline, but they are not implemented here.
+- **Answer quality is measured with the extractive generator by default.** `--answer-metrics` reports token F1, yes/no accuracy, and abstention, but without an LLM endpoint it scores the extractive fallback, so it is a lower bound rather than a measure of the LLM path. Faithfulness still relies on citation validation.
 - **Uncalibrated abstention thresholds.** Only non-positive scores trigger abstention; dense cosine and reranker logits need per-mode thresholds measured on the eval set.
 - **QASPER revision is not pinned by default.** Loading uses the `refs/convert/parquet` branch of the Hub repo (the dataset's remote loading script is never executed), but that branch head can move, so benchmark numbers can shift if the dataset is updated; set `PAPERLENS_QASPER_REVISION` to a commit on that branch to reproduce a run exactly. A commit on `main` cannot be used without executing the dataset script.
 - **Single-process serving.** The FastAPI app loads the corpus and models in-process; authentication is at most a single static API key (`PAPERLENS_API_KEY`, off by default) with no rate limiting, and there is no index persistence, so it is a demo service rather than a production deployment.

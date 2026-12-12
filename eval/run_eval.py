@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import string
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from src.generator import GroundedGenerator
 from src.ingest import (
     Passage,
     QASample,
@@ -35,6 +39,24 @@ class EvalMetrics:
     mrr: float
     mean_latency_ms: float
     evidence_recall_at_k: float = 0.0
+
+
+@dataclass(frozen=True)
+class AnswerMetrics:
+    """Aggregate answer-quality metrics for one mode.
+
+    ``token_f1`` is the mean SQuAD-style token F1 over questions with
+    free-form references; ``yes_no_accuracy`` is computed only over questions
+    with a yes/no reference. ``abstention_rate`` is the share of answers where
+    the generator abstained.
+    """
+
+    mode: str
+    num_questions: int
+    token_f1: float
+    yes_no_accuracy: float
+    yes_no_questions: int
+    abstention_rate: float
 
 
 _MIN_PARTIAL_MATCH_CHARS = 40
@@ -116,6 +138,48 @@ def compute_sample_evidence_recall(
         (compute_evidence_recall(retrieved_texts, group) for group in groups),
         default=0.0,
     )
+
+
+_ARTICLES = re.compile(r"\b(a|an|the)\b")
+# [paragraph_id] citations always contain the "::" separator.
+_CITATION_PATTERN = re.compile(r"\s*\[[^\[\]]*::[^\[\]]*\]")
+
+
+def _normalize_answer(text: str) -> str:
+    """SQuAD-style answer normalization: casefold, drop punctuation/articles."""
+    lowered = text.casefold()
+    without_punct = "".join(ch for ch in lowered if ch not in string.punctuation)
+    return " ".join(_ARTICLES.sub(" ", without_punct).split())
+
+
+def token_f1(prediction: str, reference: str) -> float:
+    """Token-level F1 between one prediction and one reference (SQuAD definition)."""
+    pred_tokens = _normalize_answer(prediction).split()
+    ref_tokens = _normalize_answer(reference).split()
+    if not pred_tokens or not ref_tokens:
+        return float(pred_tokens == ref_tokens)
+    num_same = sum((Counter(pred_tokens) & Counter(ref_tokens)).values())
+    if num_same == 0:
+        return 0.0
+    precision = num_same / len(pred_tokens)
+    recall = num_same / len(ref_tokens)
+    return 2 * precision * recall / (precision + recall)
+
+
+def best_token_f1(prediction: str, references: Sequence[str]) -> float:
+    """Best F1 across a question's reference answers (0.0 when there are none)."""
+    return max((token_f1(prediction, ref) for ref in references), default=0.0)
+
+
+def normalize_yes_no(text: str) -> str | None:
+    """Return 'yes'/'no' when the text leads with one, else None."""
+    tokens = re.findall(r"[a-z]+", text.casefold())
+    return tokens[0] if tokens and tokens[0] in {"yes", "no"} else None
+
+
+def strip_citations(answer: str) -> str:
+    """Remove [paragraph_id] citations so answer metrics score content only."""
+    return _CITATION_PATTERN.sub("", answer).strip()
 
 
 def evaluate_modes(
@@ -215,17 +279,67 @@ def evaluate_mode(
     papers_data: Sequence[tuple[list[Passage], list[QASample]]],
     mode: RetrievalMode,
     top_k: int = 5,
-    enable_dense: bool = True,
-    enable_reranker: bool = True,
 ) -> EvalMetrics:
     """Run per-paper retrieval evaluation for a single mode.
 
     Kept for backward compatibility; delegates to :func:`evaluate_modes`.
-    The ``enable_dense``/``enable_reranker`` flags are derived from
-    ``mode`` (as in ``evaluate_modes``), so explicit values that conflict
-    with the mode are ignored.
     """
     return evaluate_modes(papers_data, [mode], top_k=top_k)[0]
+
+
+def evaluate_answers(
+    papers_data: Sequence[tuple[list[Passage], list[QASample]]],
+    mode: RetrievalMode = "bm25",
+    top_k: int = 5,
+    generator: GroundedGenerator | None = None,
+) -> AnswerMetrics:
+    """Score generated answers against QASPER references.
+
+    Offline by default: with no LLM endpoint configured the generator's
+    extractive fallback is measured, so no network or models are required.
+    A generator with ``base_url`` set is called normally instead.
+    """
+    generator = generator or GroundedGenerator()
+    use_extractive = not generator.base_url
+    f1_scores: list[float] = []
+    yes_no_correct = 0
+    yes_no_total = 0
+    abstentions = 0
+    num_questions = 0
+
+    for passages, samples in papers_data:
+        if not passages or not samples:
+            continue
+        retriever = HybridRAGRetriever(
+            passages,
+            enable_dense=mode != "bm25",
+            enable_reranker=mode == "hybrid_rerank",
+        )
+        for sample in samples:
+            results = retriever.retrieve(sample.question, mode=mode, top_k=top_k)
+            response = generator.generate(
+                sample.question, results, use_extractive_fallback=use_extractive
+            )
+            prediction = strip_citations(response.answer)
+            num_questions += 1
+            if response.validation.abstained:
+                abstentions += 1
+            if sample.free_form_answers:
+                f1_scores.append(best_token_f1(prediction, sample.free_form_answers))
+            gold_yes_no = {normalize_yes_no(v) for v in sample.yes_no_answers} - {None}
+            if gold_yes_no:
+                yes_no_total += 1
+                if normalize_yes_no(prediction) in gold_yes_no:
+                    yes_no_correct += 1
+
+    return AnswerMetrics(
+        mode=mode,
+        num_questions=num_questions,
+        token_f1=(sum(f1_scores) / len(f1_scores)) if f1_scores else 0.0,
+        yes_no_accuracy=(yes_no_correct / yes_no_total) if yes_no_total else 0.0,
+        yes_no_questions=yes_no_total,
+        abstention_rate=(abstentions / num_questions) if num_questions else 0.0,
+    )
 
 
 def main() -> None:
@@ -254,6 +368,14 @@ def main() -> None:
         default=None,
         metavar="PATH",
         help="Write one JSON line per missed query to PATH for error analysis.",
+    )
+    parser.add_argument(
+        "--answer-metrics",
+        action="store_true",
+        help=(
+            "Also score answer quality (token F1, yes/no accuracy, abstention) "
+            "for the first --modes entry, using the extractive generator offline."
+        ),
     )
     args = parser.parse_args()
 
@@ -303,6 +425,19 @@ def main() -> None:
         print(
             f"| `{m.mode}` | {m.num_queries} | {m.recall_at_k:.4f} "
             f"| {m.evidence_recall_at_k:.4f} | {m.mrr:.4f} | {m.mean_latency_ms:.2f} |"
+        )
+
+    if args.answer_metrics:
+        answer_metrics = evaluate_answers(papers_data, mode=args.modes[0], top_k=args.top_k)
+        print()
+        print(
+            "| Mode | Questions | Token F1 | Yes/No Accuracy | Yes/No Questions | Abstention Rate |"
+        )
+        print("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        print(
+            f"| `{answer_metrics.mode}` | {answer_metrics.num_questions} "
+            f"| {answer_metrics.token_f1:.4f} | {answer_metrics.yes_no_accuracy:.4f} "
+            f"| {answer_metrics.yes_no_questions} | {answer_metrics.abstention_rate:.4f} |"
         )
 
 

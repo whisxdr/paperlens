@@ -8,6 +8,11 @@ import urllib.error
 import urllib.request
 
 import streamlit as st
+from dotenv import load_dotenv
+
+# Read .env before any PAPERLENS_* setting: the quickstart copies .env.example
+# to .env, and without this the UI would ignore the key/timeout configured there.
+load_dotenv()
 
 API_URL = os.getenv("PAPERLENS_API_URL", "http://127.0.0.1:8000")
 

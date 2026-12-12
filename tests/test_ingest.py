@@ -5,6 +5,9 @@ from pathlib import Path
 from unittest import mock
 
 from src.ingest import (
+    _MAX_PASSAGE_CHARS,
+    _PASSAGE_OVERLAP_CHARS,
+    _split_long_text,
     build_demo_papers,
     extract_passages_from_paper,
     extract_qa_samples_from_paper,
@@ -52,6 +55,58 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(passages[0].paper_id, "unknown")
         self.assertEqual(passages[0].paper_title, "")
         self.assertEqual(passages[0].section_name, "Section 2")
+
+    def test_extract_passages_tolerates_non_dict_full_text(self) -> None:
+        self.assertEqual(
+            extract_passages_from_paper({"id": "p1", "full_text": "not a dict"}), []
+        )
+        self.assertEqual(
+            extract_passages_from_paper(
+                {"id": "p1", "full_text": {"section_name": "S", "paragraphs": "oops"}}
+            ),
+            [],
+        )
+
+    def test_extract_qa_tolerates_non_dict_qas(self) -> None:
+        self.assertEqual(
+            extract_qa_samples_from_paper({"id": "p1", "qas": ["not", "a", "dict"]}), []
+        )
+        self.assertEqual(
+            extract_qa_samples_from_paper(
+                {"id": "p1", "qas": {"question": "Q?", "answers": {"answer": []}}}
+            ),
+            [],
+        )
+
+    def test_long_paragraph_is_split_into_overlapping_parts(self) -> None:
+        words = " ".join(f"word{i}" for i in range(600))
+        self.assertGreater(len(words), 2 * _MAX_PASSAGE_CHARS)
+        paper = {
+            "id": "p1",
+            "title": "T",
+            "full_text": {"section_name": ["Intro"], "paragraphs": [[words]]},
+        }
+        passages = extract_passages_from_paper(paper)
+
+        self.assertGreater(len(passages), 1)
+        self.assertEqual(
+            [p.paragraph_id for p in passages[:2]],
+            ["p1::s0::p0::part0", "p1::s0::p0::part1"],
+        )
+        for passage in passages:
+            self.assertLessEqual(len(passage.text), _MAX_PASSAGE_CHARS)
+            self.assertEqual(passage.section_name, "Intro")
+        # Consecutive parts share an overlap window, so the head of the next
+        # part is text already present at the tail of the previous one.
+        self.assertIn(passages[1].text[:50], passages[0].text)
+        self.assertLess(_PASSAGE_OVERLAP_CHARS, _MAX_PASSAGE_CHARS)
+        self.assertTrue(passages[-1].text.endswith(words[-20:]))
+
+    def test_splitting_long_space_free_text_makes_progress(self) -> None:
+        parts = _split_long_text("a" * 100 + " " + "b" * 5000)
+        self.assertLessEqual(len(parts), 5)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part) > _PASSAGE_OVERLAP_CHARS for part in parts))
 
     def test_extract_qa_samples_skips_null_entries(self) -> None:
         paper = {
@@ -151,6 +206,32 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(
             sample.evidence_groups, (("A1.", "A2."), ("B1.",), ("A1.",))
         )
+
+    def test_extract_qa_keeps_free_form_and_yes_no_answers(self) -> None:
+        paper = {
+            "id": "p1",
+            "qas": {
+                "question_id": ["q1"],
+                "question": ["How many?"],
+                "answers": [
+                    {
+                        "answer": [
+                            {"evidence": ["E."], "free_form_answer": "Sixty.", "yes_no": True},
+                            {
+                                "evidence": ["E."],
+                                "extractive_spans": ["about", "sixty"],
+                                "yes_no": None,
+                            },
+                            {"evidence": ["E."], "free_form_answer": "", "yes_no": "no"},
+                            {"evidence": ["E."], "free_form_answer": "Sixty.", "yes_no": True},
+                        ]
+                    }
+                ],
+            },
+        }
+        (sample,) = extract_qa_samples_from_paper(paper)
+        self.assertEqual(sample.free_form_answers, ("Sixty.", "about sixty"))
+        self.assertEqual(sample.yes_no_answers, ("yes", "no"))
 
     def test_load_papers_jsonl_skips_blank_lines(self) -> None:
         paper = build_demo_papers()[0]

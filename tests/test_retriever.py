@@ -12,11 +12,14 @@ from src.retriever import (
 class _FakeDense:
     """Minimal stand-in for DenseRetriever.search in offline tests."""
 
-    def __init__(self, passages: list[Passage]) -> None:
+    def __init__(self, passages: list[Passage], score: float = 1.0) -> None:
         self.passages = passages
+        self.score = score
 
     def search(self, query: str, top_k: int = 5) -> list[RetrievalResult]:
-        return [RetrievalResult(p, 1.0, "dense") for p in self.passages[:top_k]]
+        return [
+            RetrievalResult(p, self.score, "dense") for p in self.passages[:top_k]
+        ]
 
 
 class TestRetriever(unittest.TestCase):
@@ -63,9 +66,43 @@ class TestRetriever(unittest.TestCase):
         results = retriever.retrieve("fusion", mode="hybrid_rrf", top_k=10, candidate_k=2)
         self.assertEqual(len(results), 10)
 
+    def test_bm25_does_not_retain_token_lists(self) -> None:
+        # Only term counts and lengths are needed after indexing; keeping raw
+        # token lists doubles memory for the lifetime of the retriever.
+        retriever = BM25Retriever(self.passages)
+        self.assertFalse(hasattr(retriever, "_tokenized_docs"))
+        self.assertEqual(len(retriever._term_counts), len(self.passages))
+
     def test_reranker_requires_dense(self) -> None:
         with self.assertRaises(ValueError):
             HybridRAGRetriever(self.passages, enable_dense=False, enable_reranker=True)
+
+    def _hybrid_retriever(self, dense_score: float) -> HybridRAGRetriever:
+        retriever = HybridRAGRetriever(
+            self.passages, enable_dense=False, enable_reranker=False
+        )
+        retriever.dense = _FakeDense(self.passages, score=dense_score)
+        return retriever
+
+    def test_hybrid_rrf_abstains_when_neither_stage_has_evidence(self) -> None:
+        # RRF scores are always positive, so the fused score cannot signal
+        # "no evidence"; the underlying stages must.
+        results = self._hybrid_retriever(dense_score=-0.5).retrieve(
+            "quantum chromodynamics lattice", mode="hybrid_rrf", top_k=5
+        )
+        self.assertEqual(results, [])
+
+    def test_hybrid_rrf_keeps_dense_evidence_with_positive_score(self) -> None:
+        results = self._hybrid_retriever(dense_score=0.5).retrieve(
+            "quantum chromodynamics lattice", mode="hybrid_rrf", top_k=5
+        )
+        self.assertGreater(len(results), 0)
+
+    def test_hybrid_rrf_keeps_bm25_hits_even_with_negative_dense_score(self) -> None:
+        results = self._hybrid_retriever(dense_score=-0.5).retrieve(
+            "fusion constant", mode="hybrid_rrf", top_k=5
+        )
+        self.assertGreater(len(results), 0)
 
 
 if __name__ == "__main__":

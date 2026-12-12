@@ -43,11 +43,13 @@ class BM25Retriever:
         self.passages = list(passages)
         self.k1 = k1
         self.b = b
-        self._tokenized_docs = [tokenize(p.text) for p in self.passages]
+        # Token lists are only needed to build the index; keeping them on the
+        # instance would duplicate every passage's tokens for the whole run.
+        tokenized_docs = [tokenize(p.text) for p in self.passages]
         self._doc_freqs: Counter[str] = Counter()
-        self._doc_lens = [len(doc) for doc in self._tokenized_docs]
+        self._doc_lens = [len(doc) for doc in tokenized_docs]
         self._avgdl = sum(self._doc_lens) / len(self._doc_lens)
-        self._term_counts = [Counter(doc) for doc in self._tokenized_docs]
+        self._term_counts = [Counter(doc) for doc in tokenized_docs]
 
         for counts in self._term_counts:
             for term in counts:
@@ -248,6 +250,11 @@ class HybridRAGRetriever:
         candidate_k = max(candidate_k, top_k)
         bm25_hits = self.bm25.search(query, top_k=candidate_k)
         dense_hits = self.dense.search(query, top_k=candidate_k)
+        # RRF scores are always positive, so a fused score cannot signal "no
+        # evidence". Abstain based on the underlying stage scores instead:
+        # BM25 hits mean lexical evidence; dense cosine must be positive.
+        if not bm25_hits and (not dense_hits or max(h.score for h in dense_hits) <= 0.0):
+            return []
         fused = reciprocal_rank_fusion([bm25_hits, dense_hits], k=60, top_k=candidate_k)
 
         if mode == "hybrid_rrf":

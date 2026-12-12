@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import unittest
 import urllib.error
@@ -146,6 +147,29 @@ class TestGenerator(unittest.TestCase):
         with patch("src.generator.urllib.request.urlopen", side_effect=error):
             with self.assertRaisesRegex(RuntimeError, "rate limited"):
                 gen.generate("What is k?", results, use_extractive_fallback=False)
+
+    def test_llm_success_returns_answer_and_validates_citations(self) -> None:
+        gen = GroundedGenerator(base_url="http://llm.invalid/v1/", model="test-model")
+        results = [RetrievalResult(self.passages[0], 5.0, "bm25")]
+        answer = f"Hybrid retrieval helps [{self.passages[0].paragraph_id}]."
+        payload = json.dumps({"choices": [{"message": {"content": answer}}]}).encode()
+        response = self._mock_llm_response(payload)
+        with patch(
+            "src.generator.urllib.request.urlopen", return_value=response
+        ) as urlopen:
+            resp = gen.generate("What is k?", results, use_extractive_fallback=False)
+
+        self.assertEqual(resp.answer, answer)
+        self.assertTrue(resp.validation.is_valid)
+        self.assertEqual(resp.validation.cited_ids, (self.passages[0].paragraph_id,))
+        self.assertFalse(resp.validation.abstained)
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://llm.invalid/v1/chat/completions")
+        self.assertEqual(request.get_method(), "POST")
+        sent = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(sent["model"], "test-model")
+        self.assertEqual(sent["temperature"], 0.0)
 
     def test_llm_request_without_base_url_raises(self) -> None:
         results = [RetrievalResult(self.passages[0], 5.0, "bm25")]
