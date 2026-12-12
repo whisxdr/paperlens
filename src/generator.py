@@ -61,12 +61,18 @@ def validate_citations(
         )
 
     allowed_set = set(allowed_paragraph_ids)
+    # Bracketed prose such as [Section 3] or [1] is a reference, not a
+    # paragraph citation. A token counts as a citation when it matches a
+    # retrieved ID or has the paragraph-ID shape ("paper::section::paragraph").
     raw_citations = [c.strip() for c in _CITATION_PATTERN.findall(cleaned)]
-    invalid = tuple(cid for cid in raw_citations if cid not in allowed_set)
-    is_valid = len(raw_citations) > 0 and len(invalid) == 0
+    citations = tuple(
+        dict.fromkeys(c for c in raw_citations if c in allowed_set or "::" in c)
+    )
+    invalid = tuple(cid for cid in citations if cid not in allowed_set)
+    is_valid = len(citations) > 0 and len(invalid) == 0
     return CitationValidationResult(
         is_valid=is_valid,
-        cited_ids=tuple(raw_citations),
+        cited_ids=citations,
         invalid_ids=invalid,
         abstained=False,
     )
@@ -127,7 +133,9 @@ class GroundedGenerator:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             answer_text = str(body["choices"][0]["message"]["content"]).strip()
-        except (urllib.error.URLError, KeyError, json.JSONDecodeError) as exc:
+        except (OSError, KeyError, IndexError, json.JSONDecodeError) as exc:
+            # OSError covers URLError and socket timeouts; IndexError covers
+            # an empty choices[] list from the endpoint.
             raise RuntimeError(f"LLM generation request failed: {exc}") from exc
 
         validation = validate_citations(answer_text, allowed_ids)

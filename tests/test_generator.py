@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import MagicMock, patch
 
 from src.generator import ABSTENTION_TEXT, GroundedGenerator, validate_citations
 from src.ingest import build_demo_papers, extract_passages_from_paper
@@ -19,6 +20,25 @@ class TestGenerator(unittest.TestCase):
         self.assertFalse(bad.is_valid)
         self.assertEqual(bad.invalid_ids, ("fake::id",))
 
+    def test_validate_citations_ignores_non_citation_brackets(self) -> None:
+        allowed = [self.passages[0].paragraph_id]
+        ok = validate_citations(
+            f"Hybrid retrieval helps [{allowed[0]}]. See [Section 3] and [1].", allowed
+        )
+        self.assertTrue(ok.is_valid)
+        self.assertEqual(ok.invalid_ids, ())
+
+        alone = validate_citations("See [Section 3].", allowed)
+        self.assertFalse(alone.is_valid)
+
+    def test_validate_citations_flags_hallucinated_ids_once(self) -> None:
+        allowed = [self.passages[0].paragraph_id]
+        bad = validate_citations(
+            f"Claim [{allowed[0]}] and [fake::id] again [fake::id].", allowed
+        )
+        self.assertFalse(bad.is_valid)
+        self.assertEqual(bad.invalid_ids, ("fake::id",))
+
     def test_validate_abstention(self) -> None:
         res = validate_citations(ABSTENTION_TEXT, [self.passages[0].paragraph_id])
         self.assertTrue(res.is_valid)
@@ -30,6 +50,25 @@ class TestGenerator(unittest.TestCase):
         self.assertEqual(resp.answer, ABSTENTION_TEXT)
         self.assertTrue(resp.validation.abstained)
         self.assertTrue(resp.validation.is_valid)
+
+    def test_llm_timeout_raises_runtime_error(self) -> None:
+        gen = GroundedGenerator(base_url="http://llm.invalid/v1")
+        results = [RetrievalResult(self.passages[0], 5.0, "bm25")]
+        with patch(
+            "src.generator.urllib.request.urlopen", side_effect=TimeoutError("timed out")
+        ):
+            with self.assertRaises(RuntimeError):
+                gen.generate("What is k?", results, use_extractive_fallback=False)
+
+    def test_llm_empty_choices_raises_runtime_error(self) -> None:
+        gen = GroundedGenerator(base_url="http://llm.invalid/v1")
+        results = [RetrievalResult(self.passages[0], 5.0, "bm25")]
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"choices": []}'
+        with patch("src.generator.urllib.request.urlopen", return_value=response):
+            with self.assertRaises(RuntimeError):
+                gen.generate("What is k?", results, use_extractive_fallback=False)
 
     def test_extractive_fallback_produces_valid_citation(self) -> None:
         gen = GroundedGenerator()
