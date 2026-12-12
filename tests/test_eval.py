@@ -36,6 +36,12 @@ class TestEvaluateModes(unittest.TestCase):
         (metrics,) = evaluate_modes(_demo_papers_data(), ["bm25"], top_k=5)
         self.assertEqual(metrics.recall_at_k, 1.0)
 
+    def test_duplicate_modes_are_deduplicated(self) -> None:
+        metrics = evaluate_modes(_demo_papers_data(), ["bm25", "bm25"], top_k=5)
+        self.assertEqual(len(metrics), 1)
+        self.assertEqual(metrics[0].mode, "bm25")
+        self.assertEqual(metrics[0].num_queries, 2)
+
     def test_empty_input_returns_zero_metrics_per_mode(self) -> None:
         results = evaluate_modes([], ["bm25"], top_k=5)
         self.assertEqual(len(results), 1)

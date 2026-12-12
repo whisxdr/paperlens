@@ -55,6 +55,8 @@ def evaluate_modes(
     When ``failure_sink`` is provided it is called once per missed query
     (no hit in top_k) with a dict describing the miss, for error analysis.
     """
+    # Duplicate entries would run the same mode twice and double its query count.
+    modes = list(dict.fromkeys(modes))
     needs_dense = any(m != "bm25" for m in modes)
     needs_rerank = "hybrid_rerank" in modes
 
@@ -160,7 +162,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.threads is not None:
+    # Torch is only imported for the neural stages; BM25-only runs stay fast.
+    if args.threads is not None and any(m != "bm25" for m in args.modes):
         import torch
 
         torch.set_num_threads(args.threads)
@@ -168,16 +171,14 @@ def main() -> None:
     failure_sink: Callable[[dict[str, Any]], None] | None = None
     failures_fh = None
     if args.dump_failures is not None:
-
-        def _sink(record: dict[str, Any]) -> None:
-            nonlocal failures_fh
-            if failures_fh is None:
-                failures_fh = open(args.dump_failures, "w", encoding="utf-8")
-            failures_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-        failure_sink = _sink
         # Create/truncate eagerly so the path exists even with zero misses.
         failures_fh = open(args.dump_failures, "w", encoding="utf-8")
+        fh = failures_fh
+
+        def _sink(record: dict[str, Any]) -> None:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        failure_sink = _sink
 
     if args.demo_local:
         raw_papers = build_demo_papers()
@@ -188,11 +189,13 @@ def main() -> None:
         (extract_passages_from_paper(p), extract_qa_samples_from_paper(p)) for p in raw_papers
     ]
 
-    metrics = evaluate_modes(
-        papers_data, args.modes, top_k=args.top_k, failure_sink=failure_sink
-    )
-    if failures_fh is not None:
-        failures_fh.close()
+    try:
+        metrics = evaluate_modes(
+            papers_data, args.modes, top_k=args.top_k, failure_sink=failure_sink
+        )
+    finally:
+        if failures_fh is not None:
+            failures_fh.close()
 
     print("| Mode | Queries | Recall@{} | MRR | Mean Latency (ms) |".format(args.top_k))
     print("| :--- | :---: | :---: | :---: | :---: |")
